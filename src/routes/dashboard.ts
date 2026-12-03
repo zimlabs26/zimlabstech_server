@@ -4,7 +4,7 @@ import type { SessionUser } from '../auth/sessions.js'
 import { db } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { mpEnabled } from '../mercadopago.js'
-import { canRetry, getMpSummary, isStale, isSyncing, startSync, type MpSummary } from '../mpreports.js'
+import { canRetry, getMpSummary, isSyncing, nextRefreshAt, startSync, type MpSummary } from '../mpreports.js'
 import { requireAdmin, requireUser, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { adjustmentsByMonth, getGoal, getInitialResult, getPipeline, setGoal, setInitialResult } from '../pipeline.js'
@@ -58,7 +58,7 @@ dashboardRouter.get('/', (_req, res) => {
   const debits = { none: 0, pending: 0, authorized: 0, paused: 0 }
   let withDebit = 0
   for (const r of db
-    .prepare(`SELECT status, COUNT(DISTINCT client_id) AS n FROM subscriptions WHERE status != 'cancelled' GROUP BY status`)
+    .prepare(`SELECT status, COUNT(DISTINCT client_id) AS n FROM subscriptions WHERE status != 'cancelled' AND kind = 'maintenance' GROUP BY status`)
     .all() as { status: 'pending' | 'authorized' | 'paused'; n: number }[]) {
     debits[r.status] = r.n
     withDebit += r.n
@@ -88,7 +88,7 @@ dashboardRouter.get('/', (_req, res) => {
       .all(today) as { currency: Currency; total: number }[],
   )
   // Ingreso mensual recurrente: lo que cobran por mes los debitos activos (siempre en pesos).
-  const mrr = (db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM subscriptions WHERE status = 'authorized'`).get() as { total: number }).total
+  const mrr = (db.prepare(`SELECT COALESCE(SUM(amount), 0) AS total FROM subscriptions WHERE status = 'authorized' AND kind = 'maintenance'`).get() as { total: number }).total
   const counts = db
     .prepare(
       `SELECT SUM(CASE WHEN rejected = 1 THEN 1 ELSE 0 END) AS rejected,
@@ -194,7 +194,7 @@ dashboardRouter.get('/', (_req, res) => {
       .prepare(
         `SELECT c.id, c.name, c.email, c.maintenance_price AS price FROM clients c
          WHERE c.maintenance_plan IS NOT NULL
-           AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.client_id = c.id AND s.status != 'cancelled')
+           AND NOT EXISTS (SELECT 1 FROM subscriptions s WHERE s.client_id = c.id AND s.status != 'cancelled' AND s.kind = 'maintenance')
            AND (c.email IS NULL OR c.email = '' OR c.maintenance_price IS NULL OR c.maintenance_price <= 0 OR c.maintenance_currency != 'ARS')
          ORDER BY c.id DESC LIMIT 5`,
       )
@@ -224,8 +224,17 @@ dashboardRouter.get('/', (_req, res) => {
 /* ---------- Saldo de la cuenta de Mercado Pago ---------- */
 
 type BalanceReply =
-  | { status: 'ok'; balance: { available: number; unavailable: number; total: number; currency: string }; asOf: string; updatedAt: string; refreshing: boolean }
-  | { status: 'syncing' | 'disabled' | 'error' }
+  | {
+      status: 'ok'
+      balance: { available: number; unavailable: number; total: number; currency: string }
+      asOf: string
+      updatedAt: string
+      refreshing: boolean
+      /** Desde cuando se puede volver a actualizar (null = ya se puede). */
+      nextRefreshAt: string | null
+    }
+  | { status: 'syncing' | 'disabled' }
+  | { status: 'none' | 'error'; nextRefreshAt: string | null }
 
 const toReply = (s: MpSummary): BalanceReply => ({
   status: 'ok',
@@ -233,25 +242,45 @@ const toReply = (s: MpSummary): BalanceReply => ({
   asOf: s.asOf,
   updatedAt: s.updatedAt,
   refreshing: isSyncing(),
+  nextRefreshAt: isSyncing() ? null : nextRefreshAt(s),
+})
+
+/** Lo guardado, sin pedir nada a Mercado Pago. */
+function balanceReply(): BalanceReply {
+  if (!mpEnabled()) return { status: 'disabled' }
+  const summary = getMpSummary()
+  if (summary) return toReply(summary)
+  if (isSyncing()) return { status: 'syncing' }
+  // Nunca se actualizo: 'none' invita a tocar "Actualizar"; si el ultimo intento fallo, 'error'.
+  return { status: canRetry() ? 'none' : 'error', nextRefreshAt: nextRefreshAt(null) }
+}
+
+/**
+ * Saldo disponible, leido de los reportes de Mercado Pago. Devuelve lo ultimo guardado y NUNCA pide un reporte por su
+ * cuenta: eso lo hace solo POST /balance/refresh. Es solo lectura: nunca mueve plata.
+ */
+dashboardRouter.get('/balance', requireAdmin, (_req, res) => {
+  res.json(balanceReply())
 })
 
 /**
- * Saldo disponible, leido de los reportes de Mercado Pago. Un reporte tarda varios minutos, asi que se actualiza en
- * segundo plano: la primera vez no hay datos (status "syncing") y despues se refresca solo cada 6 horas.
- * Es solo lectura: nunca mueve plata.
+ * El administrador pide actualizar el saldo: se piden los reportes en segundo plano (tardan unos minutos).
+ * Como mucho una vez cada 24 horas; antes de eso responde 429 con desde cuando se puede.
  */
-dashboardRouter.get('/balance', requireAdmin, (_req, res) => {
+dashboardRouter.post('/balance/refresh', requireAdmin, sameOrigin, (_req, res) => {
   if (!mpEnabled()) {
     res.json({ status: 'disabled' } satisfies BalanceReply)
     return
   }
-  const summary = getMpSummary()
-  if (isStale(summary) && canRetry()) startSync()
-  if (summary) {
-    res.json(toReply(summary))
-    return
+  if (!isSyncing()) {
+    const wait = nextRefreshAt(getMpSummary())
+    if (wait) {
+      res.status(429).json({ error: 'too_soon', nextRefreshAt: wait })
+      return
+    }
+    startSync()
   }
-  res.json({ status: isSyncing() || canRetry() ? 'syncing' : 'error' } satisfies BalanceReply)
+  res.json(balanceReply())
 })
 
 /* ---------- Objetivo anual ---------- */

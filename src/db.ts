@@ -403,6 +403,10 @@ for (const [name, type] of [
   ['promo_months', 'INTEGER'],
   ['term_months', 'INTEGER'],
   ['promo_ended', 'INTEGER NOT NULL DEFAULT 0'],
+  // Tipo de debito: 'maintenance' = mantenimiento mensual sin fin (uno por cliente); 'installments' = pago de un servicio
+  // (`product`, por ejemplo 'page') en `term_months` cuotas fijas, que se da de baja sola al cobrar la ultima.
+  ['kind', "TEXT NOT NULL DEFAULT 'maintenance'"],
+  ['product', 'TEXT'],
 ] as const) {
   if (!subscriptionColumns.some((c) => c.name === name)) db.exec(`ALTER TABLE subscriptions ADD COLUMN ${name} ${type}`)
 }

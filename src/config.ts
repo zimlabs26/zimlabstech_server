@@ -1,4 +1,5 @@
 import 'dotenv/config'
+import crypto from 'node:crypto'
 import path from 'node:path'
 
 const isProd = process.env.NODE_ENV === 'production'
@@ -37,6 +38,37 @@ const withWwwVariant = (origins: string[]): string[] => {
     }
   }
   return [...all]
+}
+
+/**
+ * Clave privada de la cuenta de servicio de Google, tal como se pego en el panel del hosting, en formato PEM valido.
+ * Acepta: con "\n" literales, con los saltos de linea convertidos en espacios, con comillas alrededor, sin las lineas
+ * BEGIN/END (solo el cuerpo en base64) o el JSON completo de la cuenta de servicio. Si no es una clave valida devuelve ''
+ * (Analiticas queda como "no configurado") y lo avisa una sola vez en el log con un mensaje claro.
+ */
+function cleanPrivateKey(value: string | undefined): string {
+  let text = (value ?? '').trim().replace(/^["'`]+|["'`]+$/g, '').trim()
+  if (!text) return ''
+  // Se pego el archivo JSON entero de la cuenta de servicio: se toma su "private_key".
+  if (text.startsWith('{')) {
+    try {
+      text = String((JSON.parse(text) as { private_key?: unknown }).private_key ?? '')
+    } catch {
+      /* no era JSON valido: se sigue como texto */
+    }
+  }
+  const body = text
+    .replace(/\\n/g, '\n')
+    .replace(/-----(BEGIN|END)[A-Z ]*PRIVATE KEY-----/g, '')
+    .replace(/[^A-Za-z0-9+/=]/g, '')
+  const pem = `-----BEGIN PRIVATE KEY-----\n${body.match(/.{1,64}/g)?.join('\n') ?? ''}\n-----END PRIVATE KEY-----\n`
+  try {
+    crypto.createPrivateKey(pem)
+    return pem
+  } catch {
+    console.error('[config] GA_PRIVATE_KEY no es una clave privada valida: Analiticas queda desactivado. Pega el valor de "private_key" del JSON de la cuenta de servicio.')
+    return ''
+  }
 }
 
 export const config = {
@@ -81,7 +113,7 @@ export const config = {
    */
   gaPropertyId: (process.env.GA_PROPERTY_ID ?? '').replace(/\D/g, ''),
   gaClientEmail: process.env.GA_CLIENT_EMAIL?.trim() ?? '',
-  gaPrivateKey: (process.env.GA_PRIVATE_KEY ?? '').trim().replace(/^["']|["']$/g, '').replace(/\\n/g, '\n'),
+  gaPrivateKey: cleanPrivateKey(process.env.GA_PRIVATE_KEY),
   cookieName: 'zsid',
   sessionDays: 7,
 } as const

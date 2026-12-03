@@ -6,8 +6,7 @@ import { config } from './config.js'
 
 /**
  * Entrega la web (la carpeta compilada de /web) desde este mismo servidor. Asi la web y la API comparten origen:
- * no hace falta un proxy en medio (el de Vercel tropezaba con el limite de Hostinger), ni CORS, y la cookie de sesion
- * viaja igual que siempre. Si la carpeta no existe (desarrollo: la web corre en Vite) no se monta nada.
+ * no hace falta un proxy en medio, ni CORS, y la cookie de sesion viaja igual que siempre. Si la carpeta no existe (desarrollo: la web corre en Vite) no se monta nada.
  */
 
 const hasSite = fs.existsSync(path.join(config.staticDir, 'index.html'))
@@ -31,7 +30,7 @@ export function mountSite(app: Express): void {
 
   app.use(
     express.static(config.staticDir, {
-      // /login -> login.html, /crm -> crm.html, /world -> world.html (las mismas URLs limpias que daba Vercel).
+      // /login -> login.html, /crm -> crm.html, /world -> world.html (URLs limpias, sin .html).
       extensions: ['html'],
       index: 'index.html',
       setHeaders(res, file) {

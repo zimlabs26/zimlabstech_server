@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import type { SessionUser } from '../auth/sessions.js'
-import { discounted, liveSubscription, toDebit } from '../billing.js'
+import { discounted, hasLiveSubscription, liveInstallments, liveSubscription, toDebit } from '../billing.js'
 import { clientCode, clientSearchText, db, fillClientCodes, normalizeText } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { mpEnabled, updatePreapprovalAmount } from '../mercadopago.js'
@@ -106,6 +106,8 @@ const toClient = (r: ClientRow, services = servicesByClient([r.id]).get(r.id) ??
   services,
   /** Debito automatico vigente (null = no tiene). `link` solo mientras espera que el cliente ingrese su tarjeta. */
   debit: sub ? toDebit(sub) : null,
+  /** Servicios que esta pagando en cuotas por debito automatico (vigentes). */
+  installments: liveInstallments(r.id).map(toDebit),
   id: r.id,
   name: r.name,
   email: r.email,
@@ -551,7 +553,7 @@ clientsRouter.delete('/:id', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, m
     return
   }
 
-  if (liveSubscription(id.data)) {
+  if (hasLiveSubscription(id.data)) {
     res.status(409).json({ error: 'client_has_subscription' })
     return
   }

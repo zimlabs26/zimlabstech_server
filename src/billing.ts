@@ -36,10 +36,16 @@ export interface SubscriptionRow {
   /** Cantidad de cobros en total: al cumplirse, la suscripcion se da de baja. NULL = sin fin. */
   term_months: number | null
   promo_ended: 0 | 1
+  /** 'maintenance' = mantenimiento mensual sin fin; 'installments' = un servicio pagado en `term_months` cuotas fijas. */
+  kind: SubscriptionKind
+  /** Servicio que se paga en cuotas (por ejemplo 'page'); NULL en un mantenimiento. */
+  product: string | null
 }
 
+export type SubscriptionKind = 'maintenance' | 'installments'
+
 const columns =
-  'id, client_id, mp_id, status, amount, init_point, next_payment_date, full_amount, promo_percent, promo_months, term_months, promo_ended'
+  'id, client_id, mp_id, status, amount, init_point, next_payment_date, full_amount, promo_percent, promo_months, term_months, promo_ended, kind, product'
 
 /** Precio con descuento, en pesos enteros (centavos multiplo de 100), igual que el de las promociones de la lista. */
 export const discounted = (fullCents: number, percent: number): number => Math.round((fullCents * (100 - percent)) / 10_000) * 100
@@ -47,8 +53,29 @@ export const discounted = (fullCents: number, percent: number): number => Math.r
 const RECONCILE_PAUSE_MS = 1500
 const nowSql = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`
 
+/** Cobros aprobados de una suscripcion (en cuotas: cuantas ya pago). */
+const paidCount = (subscriptionId: number): number =>
+  (db.prepare(`SELECT COUNT(*) AS n FROM payments WHERE subscription_id = ? AND status = 'paid'`).get(subscriptionId) as { n: number }).n
+
+/** Concepto de los cobros en "Pagos": el plan de mantenimiento del cliente, o `cuotas:<servicio>` en un pago en cuotas. */
+function conceptOf(sub: SubscriptionRow): string {
+  if (sub.kind === 'installments') return `cuotas:${sub.product ?? ''}`
+  const client = db.prepare('SELECT maintenance_plan FROM clients WHERE id = ?').get(sub.client_id) as
+    | { maintenance_plan: string | null }
+    | undefined
+  return client?.maintenance_plan ?? ''
+}
+
 /** Lo que ve la web del debito de un cliente: el estado y, mientras espera la tarjeta, el link para activarlo. */
 export const toDebit = (s: SubscriptionRow) => ({
+  id: s.id,
+  kind: s.kind,
+  product: s.product,
+  /** Lo que se cobra en cada debito, en centavos. */
+  amount: s.amount,
+  /** Cantidad de cuotas (null = sin fin) y cuantas ya se cobraron. */
+  termMonths: s.term_months,
+  paid: s.term_months ? paidCount(s.id) : 0,
   status: s.status,
   link: s.status === 'pending' ? s.init_point : null,
   nextPaymentDate: s.next_payment_date,
@@ -66,11 +93,29 @@ export const toDebit = (s: SubscriptionRow) => ({
       : null,
 })
 
-/** Suscripcion vigente (no cancelada) de un cliente. */
+/** Mantenimiento vigente (no cancelado) de un cliente: hay uno solo por cliente. */
 export const liveSubscription = (clientId: number): SubscriptionRow | undefined =>
   db
-    .prepare(`SELECT ${columns} FROM subscriptions WHERE client_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 1`)
+    .prepare(
+      `SELECT ${columns} FROM subscriptions WHERE client_id = ? AND kind = 'maintenance' AND status != 'cancelled' ORDER BY id DESC LIMIT 1`,
+    )
     .get(clientId) as SubscriptionRow | undefined
+
+/** Pagos en cuotas vigentes de un cliente (puede tener varios, uno por servicio). */
+export const liveInstallments = (clientId: number): SubscriptionRow[] =>
+  db
+    .prepare(`SELECT ${columns} FROM subscriptions WHERE client_id = ? AND kind = 'installments' AND status != 'cancelled' ORDER BY id`)
+    .all(clientId) as unknown as SubscriptionRow[]
+
+/** Cualquier debito vigente (mantenimiento o cuotas) por su id, si es de ese cliente. */
+export const liveSubscriptionById = (clientId: number, id: number): SubscriptionRow | undefined =>
+  db
+    .prepare(`SELECT ${columns} FROM subscriptions WHERE id = ? AND client_id = ? AND status != 'cancelled'`)
+    .get(id, clientId) as SubscriptionRow | undefined
+
+/** El cliente tiene algun debito vigente (de cualquier tipo). */
+export const hasLiveSubscription = (clientId: number): boolean =>
+  !!db.prepare(`SELECT 1 FROM subscriptions WHERE client_id = ? AND status != 'cancelled'`).get(clientId)
 
 const byMpId = (mpId: string) =>
   db.prepare(`SELECT ${columns} FROM subscriptions WHERE mp_id = ?`).get(mpId) as SubscriptionRow | undefined
@@ -78,15 +123,12 @@ const byMpId = (mpId: string) =>
 /** Crea el cobro PENDIENTE del proximo vencimiento (si todavia no existe): asi "Pagos" muestra lo que viene. */
 function ensurePending(sub: SubscriptionRow): void {
   if (sub.status !== 'authorized' || !sub.next_payment_date) return
-  const client = db.prepare('SELECT maintenance_plan FROM clients WHERE id = ?').get(sub.client_id) as
-    | { maintenance_plan: string | null }
-    | undefined
-  if (!client) return
+  if (!db.prepare('SELECT 1 FROM clients WHERE id = ?').get(sub.client_id)) return
   // El indice unico (suscripcion, vencimiento) hace que repetir esto sea inofensivo.
   db.prepare(
     `INSERT OR IGNORE INTO payments (client_id, concept, amount, currency, due_date, subscription_id)
      VALUES (?, ?, ?, 'ARS', ?, ?)`,
-  ).run(sub.client_id, client.maintenance_plan ?? '', sub.amount, sub.next_payment_date, sub.id)
+  ).run(sub.client_id, conceptOf(sub), sub.amount, sub.next_payment_date, sub.id)
 }
 
 /** Trae el estado actual de la suscripcion en Mercado Pago y lo refleja en el CRM. */
@@ -133,9 +175,7 @@ export async function syncSubscription(mpId: string): Promise<void> {
 async function applySchedule(mpId: string): Promise<void> {
   const sub = byMpId(mpId)
   if (!sub || sub.status !== 'authorized' || !mpEnabled()) return
-  const paid = (
-    db.prepare(`SELECT COUNT(*) AS n FROM payments WHERE subscription_id = ? AND status = 'paid'`).get(sub.id) as { n: number }
-  ).n
+  const paid = paidCount(sub.id)
 
   if (sub.term_months && paid >= sub.term_months) {
     await cancelPreapproval(sub.mp_id)
@@ -186,13 +226,10 @@ function applyAuthorizedPayment(sub: SubscriptionRow, ap: AuthorizedPayment): vo
            WHERE id = ?`,
         ).run(ref, amount, target.id)
       } else if (/^\d{4}-\d{2}-\d{2}$/.test(due)) {
-        const plan = db.prepare('SELECT maintenance_plan FROM clients WHERE id = ?').get(sub.client_id) as
-          | { maintenance_plan: string | null }
-          | undefined
         db.prepare(
           `INSERT OR IGNORE INTO payments (client_id, concept, amount, currency, due_date, status, paid_at, method, provider_ref, subscription_id)
            VALUES (?, ?, ?, 'ARS', ?, 'paid', ${nowSql}, 'mercadopago', ?, ?)`,
-        ).run(sub.client_id, plan?.maintenance_plan ?? '', amount, due, ref, sub.id)
+        ).run(sub.client_id, conceptOf(sub), amount, due, ref, sub.id)
       }
     } else if (outcome === 'rejected' && target) {
       db.prepare('UPDATE payments SET rejected = 1 WHERE id = ?').run(target.id)

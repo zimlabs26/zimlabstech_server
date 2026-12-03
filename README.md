@@ -60,5 +60,14 @@ directo (`VITE_API_URL` al compilar) y el servidor acepta ese origen por CORS (`
 
 Las passkeys quedan ligadas al dominio de la web que las registra.
 
+## Web publica y CRM
+
+- La web se publica en `https://zimlabstech.com` (Hostinger). El codigo fuente esta en `web/` (Vite) de la carpeta local
+  `Zimerman/`; lo que se publica es el build (`web/dist`) en el repositorio `zimlabstech_page`.
+- Los precios NO se muestran en la web: cada plan y el mantenimiento dicen "Cotizar" y el pedido llega al CRM como
+  siempre. Los importes vigentes (con las promociones activas) se consultan en el CRM, seccion **Precios** (tabla de
+  solo consulta, visible para todos los usuarios; la lee de `GET /api/pricing`, que es publico).
+- Los importes y las promociones se editan en el CRM, seccion **Promociones** (solo administradores).
+
 El tiempo real usa Server-Sent Events (`GET /api/events`); si el proxy corta la conexion, el navegador reconecta solo y
 la pantalla se pone al dia.

@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { z } from 'zod'
 import type { SessionUser } from '../auth/sessions.js'
-import { discounted, liveSubscription, toDebit, type SubscriptionRow } from '../billing.js'
+import { discounted, liveInstallments, liveSubscription, liveSubscriptionById, toDebit, type SubscriptionRow } from '../billing.js'
 import { db } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { cancelPreapproval, createPreapproval, MpError, mpEnabled } from '../mercadopago.js'
@@ -51,9 +51,39 @@ function maintenanceOf(clientId: number): MaintenanceService | undefined {
   return rows.sort((a, b) => rank(b) - rank(a))[0]
 }
 
+/** Cuotas permitidas en un pago en cuotas. */
+const MAX_INSTALLMENTS = 36
+
+/** Cuota fija en pesos enteros (centavos multiplo de 100), redondeada hacia arriba para no cobrar de menos. */
+export const installmentOf = (totalCents: number, count: number): number => Math.ceil(totalCents / count / 100) * 100
+
+/** Pago de un servicio en cuotas: lo que se cobra en cada cuota y en total, a partir del precio del servicio. */
+interface ServiceRow {
+  product: string
+  status: string
+  price: number
+  currency: 'ARS' | 'USD'
+  discount_percent: number
+}
+
+/** Nombre del servicio para el motivo de la suscripcion que ve el cliente en Mercado Pago. */
+const SERVICE_NAMES: Record<string, string> = {
+  landing: 'Landing page',
+  page: 'Página web',
+  crmb: 'CRM básico',
+  crmf: 'CRM completo',
+  store: 'Tienda online',
+  app: 'App móvil',
+}
+
 /* ---------- Activar: crea la suscripcion y devuelve el link para el cliente ---------- */
 
-subscriptionsRouter.post('/', sameOrigin, limiter, async (req, res) => {
+subscriptionsRouter.post('/', sameOrigin, limiter, async (req, res, next) => {
+  // Pago de un servicio en cuotas: va por su propio camino (el mantenimiento sigue igual que siempre).
+  if ((req.body as { kind?: unknown } | null)?.kind === 'installments') {
+    await createInstallments(req, res).catch(next)
+    return
+  }
   // Promocion opcional: `percent`% de descuento los primeros `promoMonths` cobros, valor normal despues y baja a los
   // `termMonths`. Si los meses de descuento son todos los del periodo, el descuento dura todo el contrato.
   const promoSchema = z
@@ -176,6 +206,114 @@ subscriptionsRouter.post('/', sameOrigin, limiter, async (req, res) => {
   }
 })
 
+/**
+ * Pago de un servicio en cuotas: `installments` cuotas fijas de `total / installments` (redondeada hacia arriba a pesos
+ * enteros). `total` en centavos; si no viene, es el precio del servicio con su descuento. Al cobrarse la ultima cuota la
+ * suscripcion se da de baja sola (billing.ts, applySchedule). Puede convivir con el mantenimiento y con otros servicios.
+ */
+async function createInstallments(req: import('express').Request, res: import('express').Response): Promise<void> {
+  const body = z
+    .object({
+      kind: z.literal('installments'),
+      clientId,
+      product: z.enum(['landing', 'page', 'crmb', 'crmf', 'store', 'app']),
+      installments: z.number().int().min(2).max(MAX_INSTALLMENTS),
+      total: z.number().int().positive().max(100_000_000_00).optional(),
+    })
+    .safeParse(req.body)
+  if (!body.success) {
+    const first = body.error.issues[0]?.path[0]
+    res.status(400).json({ error: 'invalid_input', field: first === 'product' ? 'service' : 'installments' })
+    return
+  }
+  if (!mpEnabled()) {
+    res.status(503).json({ error: 'mp_disabled' })
+    return
+  }
+  const { product, installments } = body.data
+
+  const client = db.prepare('SELECT id, name, email FROM clients WHERE id = ?').get(body.data.clientId) as
+    | Pick<ClientRow, 'id' | 'name' | 'email'>
+    | undefined
+  if (!client) {
+    res.status(404).json({ error: 'not_found' })
+    return
+  }
+  if (!client.email) {
+    res.status(400).json({ error: 'invalid_input', field: 'email' })
+    return
+  }
+  const service = db
+    .prepare(
+      `SELECT product, status, price, currency, discount_percent FROM client_services
+       WHERE client_id = ? AND product = ? AND status != 'rejected'`,
+    )
+    .get(client.id, product) as ServiceRow | undefined
+  if (!service) {
+    res.status(400).json({ error: 'invalid_input', field: 'service' })
+    return
+  }
+  if (service.currency !== 'ARS') {
+    res.status(400).json({ error: 'invalid_input', field: 'currency' })
+    return
+  }
+  const total = body.data.total ?? discounted(service.price, service.discount_percent)
+  if (total <= 0) {
+    res.status(400).json({ error: 'invalid_input', field: 'price' })
+    return
+  }
+
+  const existing = liveInstallments(client.id).find((s) => s.product === product)
+  if (existing) {
+    if (existing.status === 'pending' && existing.init_point) {
+      res.json({ debit: toDebit(existing) })
+      return
+    }
+    res.status(409).json({ error: 'already_active' })
+    return
+  }
+
+  const cuota = installmentOf(total, installments)
+  const name = SERVICE_NAMES[product] ?? product
+  try {
+    const pre = await createPreapproval({
+      reason: `${name} en ${installments} cuotas - ${client.name}`.slice(0, 200),
+      externalReference: `client-${client.id}`,
+      payerEmail: client.email,
+      amount: cuota / 100,
+    })
+    if (!pre.init_point) throw new Error('Mercado Pago no devolvio el link de activacion')
+
+    const user = res.locals.user as SessionUser
+    const id = db.transaction(() => {
+      const inserted = db
+        .prepare(
+          `INSERT INTO subscriptions (client_id, mp_id, status, amount, init_point, created_by, term_months, kind, product)
+           VALUES (?, ?, 'pending', ?, ?, ?, ?, 'installments', ?)`,
+        )
+        .run(client.id, pre.id, cuota, pre.init_point, user.id, installments, product)
+      // Pagar el servicio es cerrar su venta: pasa a "cliente".
+      if (service.status !== 'client') {
+        db.prepare(`UPDATE client_services SET status = 'client' WHERE client_id = ? AND product = ?`).run(client.id, product)
+        db.prepare('UPDATE clients SET prospect = 0 WHERE id = ?').run(client.id)
+      }
+      return Number(inserted.lastInsertRowid)
+    })()
+
+    emit('clients', { exceptCid: res.locals.cid })
+    res.status(201).json({ debit: toDebit(liveSubscriptionById(client.id, id) as SubscriptionRow) })
+  } catch (error) {
+    captureError(error, { kind: 'mercadopago', message: 'No se pudo crear el pago en cuotas en Mercado Pago', path: req.path, method: req.method, alert: false })
+    const reason = error instanceof MpError ? JSON.stringify(error.body) : ''
+    const payerProblem = /payer|different site|test users/i.test(reason)
+    const mpBody = error instanceof MpError ? (error.body as { message?: unknown } | null) : null
+    const detail = String(
+      error instanceof MpError ? (mpBody?.message ?? `HTTP ${error.status}`) : error instanceof Error ? error.message : 'error',
+    ).slice(0, 200)
+    res.status(502).json({ error: 'mp_error', detail, ...(payerProblem ? { field: 'email' } : {}) })
+  }
+}
+
 /* ---------- Cancelar ---------- */
 
 subscriptionsRouter.delete('/:clientId', sameOrigin, limiter, async (req, res) => {
@@ -184,7 +322,13 @@ subscriptionsRouter.delete('/:clientId', sameOrigin, limiter, async (req, res) =
     res.status(400).json({ error: 'invalid_input' })
     return
   }
-  const sub = liveSubscription(id.data)
+  // `?id=`: un debito puntual (por ejemplo un pago en cuotas); sin el, el mantenimiento del cliente.
+  const subId = req.query.id === undefined ? null : z.coerce.number().int().positive().safeParse(req.query.id)
+  if (subId && !subId.success) {
+    res.status(400).json({ error: 'invalid_input' })
+    return
+  }
+  const sub = subId ? liveSubscriptionById(id.data, subId.data!) : liveSubscription(id.data)
   if (!sub) {
     res.status(404).json({ error: 'not_found' })
     return

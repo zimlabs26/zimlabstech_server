@@ -10,6 +10,8 @@ import { MpError, mpDownload, mpEnabled, mpRequest } from './mercadopago.js'
  *  - Ingresos de cada mes: lo que entro como "payment" (pagos, transferencias, dinero en cuenta).
  * Todo es de SOLO LECTURA sobre el dinero: solo se piden y descargan reportes. Los importes se guardan en centavos.
  * Un reporte tarda varios minutos en generarse, por eso corre en segundo plano y el resultado queda guardado.
+ * NUNCA se pide solo: unicamente cuando un administrador toca "Actualizar" en el dashboard, y como mucho una vez cada
+ * 24 horas (tras un fallo se puede reintentar a los 15 minutos).
  */
 
 db.exec(`
@@ -33,22 +35,27 @@ export interface MpSummary {
 }
 
 const KEY = 'release'
-const STALE_MS = 6 * 3600_000
 const DAY = 86_400_000
+/** Minimo entre dos actualizaciones correctas del saldo. */
+const REFRESH_EVERY_MS = DAY
 
 export const getMpSummary = (): MpSummary | null => {
   const row = db.prepare('SELECT value FROM mp_summary WHERE key = ?').get(KEY) as { value: string } | undefined
   return row ? (JSON.parse(row.value) as MpSummary) : null
 }
 
-/** Hace mas de 6 horas que no se actualiza (o nunca se hizo). */
-export const isStale = (s: MpSummary | null) => !s || Date.now() - Date.parse(s.updatedAt) > STALE_MS
 
 let running: Promise<void> | null = null
 export const isSyncing = () => running !== null
 let lastFailure = 0
 /** Tras un fallo no se reintenta por 15 minutos (no insistir contra la API ni llenar el registro de errores). */
 export const canRetry = () => Date.now() - lastFailure > 15 * 60_000
+
+/** Desde cuando se puede volver a pedir el saldo (ISO), o null si ya se puede. */
+export function nextRefreshAt(s: MpSummary | null): string | null {
+  const after = Math.max(s ? Date.parse(s.updatedAt) + REFRESH_EVERY_MS : 0, lastFailure ? lastFailure + 15 * 60_000 : 0)
+  return after > Date.now() ? new Date(after).toISOString() : null
+}
 
 /* ---------- CSV ---------- */
 

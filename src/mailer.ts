@@ -337,9 +337,22 @@ const PLAN_NAMES: Record<string, string> = {
   crmf: 'Cuidado de CRM completo',
 }
 
+const SERVICE_NAMES: Record<string, string> = {
+  landing: 'Landing page',
+  page: 'Página web',
+  crmb: 'CRM básico',
+  crmf: 'CRM completo',
+  store: 'Tienda online',
+  app: 'App móvil',
+}
+
+/** Nombre del concepto del cobro: un plan de mantenimiento o `cuotas:<servicio>` (pago de un servicio en cuotas). */
+const conceptName = (concept: string): string =>
+  concept.startsWith('cuotas:') ? `${SERVICE_NAMES[concept.slice(7)] ?? 'Servicio'} (en cuotas)` : (PLAN_NAMES[concept] ?? 'Mantenimiento')
+
 export interface ChargeInfo {
   clientName: string
-  /** Codigo del plan de mantenimiento (concepto del cobro). */
+  /** Concepto del cobro: codigo del plan de mantenimiento o `cuotas:<servicio>`. */
   plan: string
   /** Centavos de ARS. */
   amount: number
@@ -375,7 +388,7 @@ const clientFooter = () =>
 
 /** Una semana antes: avisa que se va a hacer el cobro del debito automatico. */
 export function sendChargeReminder(to: string, c: ChargeInfo): Promise<MailStatus> {
-  const plan = PLAN_NAMES[c.plan] ?? 'Mantenimiento'
+  const plan = conceptName(c.plan)
   const date = longDate(c.date)
   const text = [
     `Hola ${clean(c.clientName)},`,
@@ -410,7 +423,7 @@ export function sendChargeReminder(to: string, c: ChargeInfo): Promise<MailStatu
 
 /** El dia del cobro: confirma que se hizo correctamente. */
 export function sendChargePaid(to: string, c: ChargeInfo): Promise<MailStatus> {
-  const plan = PLAN_NAMES[c.plan] ?? 'Mantenimiento'
+  const plan = conceptName(c.plan)
   const date = longDate(c.date)
   const text = [
     `Hola ${clean(c.clientName)},`,

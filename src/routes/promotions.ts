@@ -145,7 +145,12 @@ promotionsRouter.put('/prices', sameOrigin, limiter, (req, res) => {
         ).run(product, amount)
       }
     }
+    // Lo que todavia no se vendio (posible cliente o propuesta) toma el precio nuevo. Lo contratado y lo rechazado no.
+    const current = effectivePrices()
+    const update = db.prepare("UPDATE client_services SET price = ? WHERE product = ? AND currency = 'ARS' AND status IN ('prospect', 'proposal')")
+    for (const product of Object.keys(parsed.data.prices) as Product[]) update.run(current[product].final, product)
   })()
+  emit('clients') // la lista de clientes y el pipeline del dashboard cambian con esos precios
   emit('prices', { exceptCid: res.locals.cid }) // las demas pantallas se ponen al dia solas
   res.json(snapshot())
 })

@@ -348,6 +348,20 @@ if (!servicesSql.includes("'hosting'")) {
     db.exec('CREATE INDEX IF NOT EXISTS idx_client_services_client ON client_services(client_id)')
   })()
 }
+// Cuando se vendio cada servicio: el objetivo y el pipeline se miran por ano. Los disparadores la ponen (y la sacan) sea
+// cual sea el camino que cambie el estado; lo que ya estaba contratado toma la fecha de alta del cliente.
+if (!(db.prepare('PRAGMA table_info(client_services)').all() as { name: string }[]).some((c) => c.name === 'sold_at')) {
+  db.exec('ALTER TABLE client_services ADD COLUMN sold_at TEXT')
+  db.exec(`UPDATE client_services SET sold_at = (SELECT created_at FROM clients WHERE clients.id = client_services.client_id) WHERE status = 'client'`)
+}
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS client_services_sold_insert AFTER INSERT ON client_services WHEN NEW.status = 'client' AND NEW.sold_at IS NULL
+  BEGIN UPDATE client_services SET sold_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS client_services_sold_update AFTER UPDATE OF status ON client_services WHEN NEW.status = 'client' AND NEW.sold_at IS NULL
+  BEGIN UPDATE client_services SET sold_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = NEW.id; END;
+  CREATE TRIGGER IF NOT EXISTS client_services_unsold AFTER UPDATE OF status ON client_services WHEN NEW.status != 'client' AND NEW.sold_at IS NOT NULL
+  BEGIN UPDATE client_services SET sold_at = NULL WHERE id = NEW.id; END;
+`)
 // Un descuento solo tiene sentido en un mantenimiento: si algun proyecto lo traia, vuelve a su precio de lista.
 if (!hadClientServices) {
   // Lo que ya estaba cargado: el plan de mantenimiento de cada cliente pasa a ser un servicio de mantenimiento

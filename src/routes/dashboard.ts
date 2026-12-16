@@ -27,34 +27,46 @@ const money = (rows: { currency: Currency; total: number }[]): Record<Currency, 
 }
 
 /**
- * Objetivo y resultado de un ano. Cobrado (ya sin los ajustes): de los reportes de Mercado Pago, y de los pagos del CRM
- * en los meses que no estan en ellos. Un ano futuro todavia no tiene cobrado ni costos.
+ * Todo lo de un ano: objetivos, pipeline y mes a mes. Cobrado (ya sin los ajustes): de los reportes de Mercado Pago, y de
+ * los pagos del CRM en los meses que no estan en ellos. Un ano futuro todavia no tiene cobrado ni costos.
  */
-function yearGoal(year: number) {
+function yearData(year: number) {
   const now = new Date()
   const current = now.getUTCFullYear()
-  const lastMonth = year < current ? 12 : year === current ? now.getUTCMonth() + 1 : 0
-  const crm = new Map(
-    (
-      db
-        .prepare(`SELECT substr(paid_at, 1, 7) AS m, SUM(amount) AS total FROM payments WHERE status = 'paid' AND currency = 'ARS' AND substr(paid_at, 1, 4) = ? GROUP BY m`)
-        .all(String(year)) as { m: string; total: number }[]
-    ).map((r) => [r.m, r.total]),
-  )
+  const shown = year === current ? now.getUTCMonth() + 1 : 12
+  const paid = (join: string) =>
+    new Map(
+      (
+        db
+          .prepare(`SELECT substr(p.paid_at, 1, 7) AS m, SUM(p.amount) AS total FROM payments p ${join} WHERE p.status = 'paid' AND p.currency = 'ARS' AND substr(p.paid_at, 1, 4) = ? GROUP BY m`)
+          .all(String(year)) as { m: string; total: number }[]
+      ).map((r) => [r.m, r.total]),
+    )
+  const crm = paid('')
+  const debit = paid(`JOIN subscriptions s ON s.id = p.subscription_id AND s.kind = 'maintenance'`)
   const mpIncome = getMpSummary()?.income ?? {}
   const adjustments = adjustmentsByMonth()
   const expenses = db.prepare('SELECT id, name, amount, frequency, start_month, end_month, note FROM expenses').all() as unknown as ExpenseRow[]
-  let collectedYear = 0
-  let costsYear = 0
-  for (let i = 1; i <= lastMonth; i++) {
-    const m = `${year}-${String(i).padStart(2, '0')}`
-    collectedYear += Math.max(0, (mpIncome[m] ?? crm.get(m) ?? 0) - (adjustments[m] ?? 0))
-    costsYear += costsForMonth(expenses, m)
+  const yearly = Array.from({ length: shown }, (_, i) => {
+    const month = `${year}-${String(i + 1).padStart(2, '0')}`
+    const future = year > current
+    const collected = future ? 0 : Math.max(0, (mpIncome[month] ?? crm.get(month) ?? 0) - (adjustments[month] ?? 0))
+    return { month, paid: collected, maintenance: Math.min(debit.get(month) ?? 0, collected), expected: 0, costs: future ? 0 : costsForMonth(expenses, month) }
+  })
+  const sum = (key: 'paid' | 'maintenance' | 'costs') => yearly.reduce((s, m) => s + m[key], 0)
+  const goal = {
+    year,
+    amount: getGoal(year),
+    maintAmount: getGoal(year, 'maint'),
+    collectedYear: sum('paid'),
+    maintCollected: sum('maintenance'),
+    costsYear: sum('costs'),
+    initial: getInitialResult(year),
   }
-  return { year, amount: getGoal(year), collectedYear, costsYear, initial: getInitialResult(year) }
+  return { goal, pipeline: getPipeline(year), yearly }
 }
 
-const yearSchema = z.coerce.number().int().min(2020).max(2100)
+const yearSchema = z.coerce.number().int().min(2026).max(2100)
 
 /** Una sola respuesta con todo lo que dibuja el dashboard. Importes en centavos. */
 dashboardRouter.get('/', (_req, res) => {
@@ -200,7 +212,7 @@ dashboardRouter.get('/', (_req, res) => {
 
   // El resultado del ano (cobrado menos costos) puede ser negativo: la plata que pusieron los socios no es ganancia.
   // `initial`: contador con el que arranca el resultado del ano (puede ser negativo).
-  const goal = yearGoal(now.getUTCFullYear())
+  const ofYear = yearData(now.getUTCFullYear())
 
   /* ---------- Requiere atencion ---------- */
 
@@ -235,8 +247,7 @@ dashboardRouter.get('/', (_req, res) => {
   res.json({
     clients,
     admin: {
-      goal,
-      pipeline: getPipeline(),
+      ...ofYear,
       debits,
       // Resultado del mes (en pesos): lo cobrado menos los costos fijos. Puede ser negativo (perdida).
       money: { collectedMonth: { ...collectedMonth, ARS: collectedNow }, pending, overdue, mrr, costsMonth, resultMonth: collectedNow - costsMonth },
@@ -313,7 +324,7 @@ dashboardRouter.get('/goal', requireAdmin, (req, res) => {
     res.status(400).json({ error: 'invalid_input', field: 'year' })
     return
   }
-  res.json({ goal: yearGoal(year.data) })
+  res.json(yearData(year.data))
 })
 
 dashboardRouter.put('/goal', requireAdmin, sameOrigin, limiter, (req, res) => {
@@ -321,6 +332,7 @@ dashboardRouter.put('/goal', requireAdmin, sameOrigin, limiter, (req, res) => {
     .object({
       amount: z.number().int().min(0).max(100_000_000_000_00),
       initial: z.number().int().min(-100_000_000_000_00).max(100_000_000_000_00).optional(),
+      maintAmount: z.number().int().min(0).max(100_000_000_000_000_00).optional(),
       /** Ano del objetivo; sin esto, el actual. */
       year: yearSchema.optional(),
     })
@@ -331,6 +343,7 @@ dashboardRouter.put('/goal', requireAdmin, sameOrigin, limiter, (req, res) => {
   }
   const year = parsed.data.year ?? new Date().getUTCFullYear()
   setGoal(year, parsed.data.amount)
+  if (parsed.data.maintAmount !== undefined) setGoal(year, parsed.data.maintAmount, 'maint')
   if (parsed.data.initial !== undefined) setInitialResult(year, parsed.data.initial)
   emit('payments', { adminsOnly: true, exceptCid: res.locals.cid })
   res.json({ goal: { year, amount: getGoal(year), initial: getInitialResult(year) } })

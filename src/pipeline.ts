@@ -40,25 +40,48 @@ interface ServiceRow {
   currency: 'ARS' | 'USD' | null
   discount_percent: number | null
   discount_months: number | null
+  sold_at: string | null
+  created_at: string
 }
 
 const zero = (): Record<PipelineState, number> => ({ client: 0, proposal: 0, prospect: 0, rejected: 0 })
 
 /**
- * Valor de un servicio en un ano. Un proyecto es un pago unico. Un mantenimiento es mensual: se multiplica por 12 y, si
- * tiene descuento, los primeros `discount_months` meses (o todo el ano si no tiene fin) se cobran con el descuento.
+ * Valor de un servicio en un ano; null = no le corresponde a ese ano.
+ *  - Vendido: un proyecto cuenta solo en el ano de la venta; un mantenimiento, los meses de cada ano desde que se vendio.
+ *  - Abierto (propuesta o posible cliente): de este ano en adelante; rechazado: solo este ano.
+ * El descuento de un mantenimiento corre desde el primer mes; sin `discount_months` no tiene fin.
  */
-export function annualValue(s: { product: string; price: number; discount_percent: number; discount_months: number | null }): number {
+export function yearValue(
+  s: { product: string; status: PipelineState; price: number; discount_percent: number; discount_months: number | null; since: string },
+  year: number,
+  now = new Date(),
+): number | null {
+  const current = now.getUTCFullYear()
+  const maint = s.product.startsWith('maint_')
   const discounted = Math.round((s.price * (100 - s.discount_percent)) / 100)
-  if (!s.product.startsWith('maint_')) return discounted
-  const months = s.discount_months === null ? 12 : Math.min(12, s.discount_months)
-  return discounted * months + s.price * (12 - months)
+  let from = 0 // primer mes del ano que cuenta (0 = enero)
+  let before = 0 // meses de servicio anteriores a ese
+  if (s.status === 'client') {
+    const sold = new Date(s.since)
+    const soldYear = sold.getUTCFullYear()
+    if (year < soldYear || (!maint && year !== soldYear)) return null
+    if (year === soldYear) from = sold.getUTCMonth()
+    else before = (year - soldYear) * 12 - sold.getUTCMonth()
+  } else {
+    if (year < current || (s.status === 'rejected' && year !== current)) return null
+    if (year === current) from = now.getUTCMonth()
+  }
+  if (!maint) return discounted
+  const months = 12 - from
+  const cheap = s.discount_months === null ? months : Math.max(0, Math.min(months, s.discount_months - before))
+  return discounted * cheap + s.price * (months - cheap)
 }
 
-export function getPipeline(): Pipeline {
+export function getPipeline(year: number): Pipeline {
   const rows = db
     .prepare(
-      `SELECT c.id AS client_id, c.prospect, s.product, s.status, s.price, s.currency, s.discount_percent, s.discount_months
+      `SELECT c.id AS client_id, c.prospect, c.created_at, s.product, s.status, s.price, s.currency, s.discount_percent, s.discount_months, s.sold_at
        FROM clients c LEFT JOIN client_services s ON s.client_id = c.id`,
     )
     .all() as unknown as ServiceRow[]
@@ -69,20 +92,29 @@ export function getPipeline(): Pipeline {
   const hosting = zero()
   const valueUsd = zero()
   const stateOf = new Map<number, PipelineState>()
+  const current = new Date().getUTCFullYear()
 
   for (const r of rows) {
     // Cliente sin servicios cargados: vale lo que dice su ficha (posible cliente o cliente).
     const own: PipelineState = r.status ?? (r.prospect === 1 ? 'prospect' : 'client')
-    const current = stateOf.get(r.client_id)
-    if (!current || rank[own] > rank[current]) stateOf.set(r.client_id, own)
-
+    let amount: number | null = null
     if (r.status && r.product && r.price !== null) {
-      const annual = annualValue({ product: r.product, price: r.price, discount_percent: r.discount_percent ?? 0, discount_months: r.discount_months })
-      if (r.currency === 'USD') valueUsd[r.status] += annual
+      amount = yearValue(
+        { product: r.product, status: r.status, price: r.price, discount_percent: r.discount_percent ?? 0, discount_months: r.discount_months, since: r.sold_at ?? r.created_at },
+        year,
+      )
+      if (amount === null) continue
+    } else if (year < (own === 'client' ? new Date(r.created_at).getUTCFullYear() : current)) continue
+
+    const state = stateOf.get(r.client_id)
+    if (!state || rank[own] > rank[state]) stateOf.set(r.client_id, own)
+
+    if (r.status && r.product && amount !== null) {
+      if (r.currency === 'USD') valueUsd[r.status] += amount
       else {
-        value[r.status] += annual
-        if (r.product.startsWith('maint_')) maintenance[r.status] += annual
-        if (r.product === 'hosting' || r.product === 'domain') hosting[r.status] += annual
+        value[r.status] += amount
+        if (r.product.startsWith('maint_')) maintenance[r.status] += amount
+        if (r.product === 'hosting' || r.product === 'domain') hosting[r.status] += amount
       }
     }
   }
@@ -92,21 +124,23 @@ export function getPipeline(): Pipeline {
 
 /* ---------- Objetivo anual ---------- */
 
-const goalKey = (year: number) => `annual_goal:${year}`
+/** Dos objetivos por ano: ventas (la pagina y proyectos) y mantenimientos. */
+export type GoalKind = 'sales' | 'maint'
+const goalKey = (year: number, kind: GoalKind) => `${kind === 'sales' ? 'annual_goal' : 'maint_goal'}:${year}`
 
-/** Objetivo anual de un ano en centavos de ARS (0 = todavia no se cargo). */
-export function getGoal(year: number): number {
-  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(goalKey(year)) as { value: string } | undefined
+/** Objetivo de un ano en centavos de ARS (0 = todavia no se cargo). */
+export function getGoal(year: number, kind: GoalKind = 'sales'): number {
+  const row = db.prepare('SELECT value FROM app_settings WHERE key = ?').get(goalKey(year, kind)) as { value: string } | undefined
   const n = row ? Number(row.value) : 0
   return Number.isFinite(n) && n > 0 ? n : 0
 }
 
-export function setGoal(year: number, amount: number): void {
+export function setGoal(year: number, amount: number, kind: GoalKind = 'sales'): void {
   if (amount <= 0) {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(goalKey(year))
+    db.prepare('DELETE FROM app_settings WHERE key = ?').run(goalKey(year, kind))
     return
   }
-  db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(goalKey(year), String(amount))
+  db.prepare('INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(goalKey(year, kind), String(amount))
 }
 
 /* ---------- Contador inicial del ano ---------- */

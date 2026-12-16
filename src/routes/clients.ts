@@ -304,15 +304,19 @@ function derive(c: z.infer<typeof clientSchema>): { plan: Plan | null; price: nu
 
 /** Reemplaza los servicios del cliente por los que llegan. Va dentro de la transaccion que guarda al cliente. */
 function saveServices(clientId: number, services: NonNullable<z.infer<typeof clientSchema>['services']>): void {
+  // La fecha de venta se conserva: las filas se rehacen en cada guardado.
+  const sold = new Map(
+    (db.prepare('SELECT product, sold_at FROM client_services WHERE client_id = ?').all(clientId) as { product: string; sold_at: string | null }[]).map((r) => [r.product, r.sold_at]),
+  )
   db.prepare('DELETE FROM client_services WHERE client_id = ?').run(clientId)
   const insert = db.prepare(
-    'INSERT INTO client_services (client_id, product, status, price, currency, discount_percent, discount_months) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO client_services (client_id, product, status, price, currency, discount_percent, discount_months, sold_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
   )
   for (const s of services) {
     // Solo los mantenimientos (que se cobran todos los meses) llevan descuento; un proyecto se vende a su precio de lista.
     // Todos los servicios pueden llevar descuento; los meses solo tienen sentido en los mantenimientos (se cobran todos los meses).
     const percent = s.discountPercent
-    insert.run(clientId, s.product, s.status, s.price, s.currency, percent, percent && s.product.startsWith('maint_') ? s.discountMonths : null)
+    insert.run(clientId, s.product, s.status, s.price, s.currency, percent, percent && s.product.startsWith('maint_') ? s.discountMonths : null, s.status === 'client' ? (sold.get(s.product) ?? null) : null)
   }
 }
 

@@ -48,6 +48,9 @@ export const getMpSummary = (): MpSummary | null => {
 let running: Promise<void> | null = null
 export const isSyncing = () => running !== null
 let lastFailure = 0
+let lastError: string | null = null
+/** Motivo del ultimo intento fallido (null si el ultimo salio bien): se muestra en el dashboard. */
+export const syncError = () => lastError
 /** Tras un fallo no se reintenta por 15 minutos (no insistir contra la API ni llenar el registro de errores). */
 export const canRetry = () => Date.now() - lastFailure > 15 * 60_000
 
@@ -198,7 +201,9 @@ async function run(): Promise<void> {
     for (const [m, v] of Object.entries(r.income)) income[m] = (income[m] ?? 0) + v
     for (const [m, v] of Object.entries(r.yields)) yields[m] = (yields[m] ?? 0) + v
   }
-  const balance = reports[reports.length - 1]?.balance ?? 0
+  // Un tramo sin movimientos puede no traer saldo: vale el ultimo que si lo trae. Sin ninguno es un fallo, no un cero.
+  const balance = reports.map((r) => r.balance).filter((b) => b !== null).at(-1)
+  if (balance === undefined) throw new Error('Los reportes de Mercado Pago no traen el saldo')
   const summary: MpSummary = { balance, asOf: iso(now), income, yields, updatedAt: new Date().toISOString() }
   db.prepare(
     "INSERT INTO mp_summary (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
@@ -208,9 +213,11 @@ async function run(): Promise<void> {
 /** Actualiza el saldo y los ingresos en segundo plano. Si ya hay una actualizacion en curso, no hace otra. */
 export function startSync(): void {
   if (running || !mpEnabled()) return
+  lastError = null
   running = run()
     .catch((error) => {
       lastFailure = Date.now()
+      lastError = String(error instanceof Error ? error.message : error).slice(0, 200)
       captureError(error, { kind: 'mercadopago', message: 'No se pudo actualizar el saldo desde los reportes de Mercado Pago', path: '/api/dashboard/balance', method: 'GET', alert: false })
     })
     .finally(() => {

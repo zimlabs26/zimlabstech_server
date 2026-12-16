@@ -121,6 +121,7 @@ const toClient = (r: ClientRow, services = servicesByClient([r.id]).get(r.id) ??
   currency: r.maintenance_currency,
   /** Posible cliente: pidio una cotizacion pero todavia no es cliente. */
   prospect: r.prospect === 1,
+  rejected: services.length > 0 && services.every((s) => s.status === 'rejected'),
   createdAt: r.created_at,
   }
 }
@@ -133,9 +134,15 @@ const listSchema = z.object({
   cursor: z.coerce.number().int().positive().optional(),
   q: z.string().trim().max(100).optional(),
   category: z.enum(categories).optional(),
-  /** Solo clientes o solo posibles clientes (sin esto, todos). */
-  kind: z.enum(['client', 'prospect']).optional(),
+  /** Solo clientes, solo posibles clientes o solo rechazados (sin esto, todos). */
+  kind: z.enum(['client', 'prospect', 'rejected']).optional(),
 })
+
+/** Rechazado = tiene servicios y todos estan rechazados (la misma regla que el pipeline del dashboard). */
+const rejectedSql = `(EXISTS (SELECT 1 FROM client_services s WHERE s.client_id = clients.id)
+  AND NOT EXISTS (SELECT 1 FROM client_services s WHERE s.client_id = clients.id AND s.status != 'rejected'))`
+/** Cada cliente cae en un solo tipo: un rechazado no cuenta ademas como posible cliente. */
+const kindSql = `CASE WHEN ${rejectedSql} THEN 'rejected' WHEN prospect = 1 THEN 'prospect' ELSE 'client' END`
 
 /** Escapa % _ \ para que lo que escribe el usuario se busque literal dentro de LIKE. */
 const escapeLike = (term: string) => term.replace(/[\\%_]/g, '\\$&')
@@ -158,18 +165,18 @@ clientsRouter.get('/', (req, res) => {
 
   const whereQuery = searchSql ? `WHERE ${searchSql}` : ''
 
-  // Contadores por tipo (cliente / posible cliente): respetan la busqueda pero NO el tipo elegido.
+  // Contadores por tipo (cliente / posible cliente / rechazado): respetan la busqueda pero NO el tipo elegido.
   const kindRows = db
-    .prepare(`SELECT prospect, COUNT(*) AS n FROM clients ${whereQuery} GROUP BY prospect`)
-    .all(...searchParams) as { prospect: 0 | 1; n: number }[]
-  const kinds = { all: 0, client: 0, prospect: 0 }
+    .prepare(`SELECT ${kindSql} AS kind, COUNT(*) AS n FROM clients ${whereQuery} GROUP BY 1`)
+    .all(...searchParams) as { kind: 'client' | 'prospect' | 'rejected'; n: number }[]
+  const kinds = { all: 0, client: 0, prospect: 0, rejected: 0 }
   for (const g of kindRows) {
-    kinds[g.prospect === 1 ? 'prospect' : 'client'] = g.n
+    kinds[g.kind] = g.n
     kinds.all += g.n
   }
 
   // Busqueda + tipo (constantes, no vienen de afuera): la base de los contadores por categoria y de la lista.
-  const baseConditions = [...(searchSql ? [searchSql] : []), ...(kind ? [`prospect = ${kind === 'prospect' ? 1 : 0}`] : [])]
+  const baseConditions = [...(searchSql ? [searchSql] : []), ...(kind ? [`${kindSql} = '${kind}'`] : [])]
   const baseWhere = baseConditions.length ? `WHERE ${baseConditions.join(' AND ')}` : ''
 
   // Contadores por categoria: respetan la busqueda y el tipo pero NO el filtro de categoria (asi los chips siempre informan).

@@ -4,7 +4,7 @@ import type { SessionUser } from '../auth/sessions.js'
 import { db } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { mpEnabled } from '../mercadopago.js'
-import { canRetry, getMpSummary, isSyncing, nextRefreshAt, startSync, type MpSummary } from '../mpreports.js'
+import { canRetry, getMpSummary, isSyncing, syncError, nextRefreshAt, startSync, type MpSummary } from '../mpreports.js'
 import { requireAdmin, requireUser, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { adjustmentsByMonth, getGoal, getInitialResult, getPipeline, setGoal, setInitialResult } from '../pipeline.js'
@@ -232,9 +232,11 @@ type BalanceReply =
       refreshing: boolean
       /** Desde cuando se puede volver a actualizar (null = ya se puede). */
       nextRefreshAt: string | null
+      /** El ultimo intento de actualizar fallo: el saldo mostrado es el anterior. */
+      failed: string | null
     }
   | { status: 'syncing' | 'disabled' }
-  | { status: 'none' | 'error'; nextRefreshAt: string | null }
+  | { status: 'none' | 'error'; nextRefreshAt: string | null; failed: string | null }
 
 const toReply = (s: MpSummary): BalanceReply => ({
   status: 'ok',
@@ -243,6 +245,7 @@ const toReply = (s: MpSummary): BalanceReply => ({
   updatedAt: s.updatedAt,
   refreshing: isSyncing(),
   nextRefreshAt: isSyncing() ? null : nextRefreshAt(s),
+  failed: syncError(),
 })
 
 /** Lo guardado, sin pedir nada a Mercado Pago. */
@@ -252,7 +255,7 @@ function balanceReply(): BalanceReply {
   if (summary) return toReply(summary)
   if (isSyncing()) return { status: 'syncing' }
   // Nunca se actualizo: 'none' invita a tocar "Actualizar"; si el ultimo intento fallo, 'error'.
-  return { status: canRetry() ? 'none' : 'error', nextRefreshAt: nextRefreshAt(null) }
+  return { status: canRetry() ? 'none' : 'error', nextRefreshAt: nextRefreshAt(null), failed: syncError() }
 }
 
 /**

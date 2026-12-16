@@ -1,6 +1,7 @@
 import { db } from './db.js'
 import { captureError } from './errorlog.js'
 import { MpError, mpDownload, mpEnabled, mpRequest } from './mercadopago.js'
+import { emit } from './realtime.js'
 
 /**
  * Saldo e ingresos reales de la cuenta de Mercado Pago, a partir del "reporte de dinero liberado".
@@ -210,7 +211,9 @@ export function startSync(): void {
     })
     .finally(() => {
       running = null
+      emit('payments', { adminsOnly: true }) // termino: todos ven el saldo y la hora nuevos (o el motivo del fallo)
     })
+  emit('payments', { adminsOnly: true }) // empezo: todos ven que ya se esta actualizando
 }
 
 /* ---------- Actualizacion diaria ---------- */

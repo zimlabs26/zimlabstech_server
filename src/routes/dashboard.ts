@@ -4,7 +4,7 @@ import type { SessionUser } from '../auth/sessions.js'
 import { db } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { mpEnabled } from '../mercadopago.js'
-import { canRetry, getMpSummary, isSyncing, syncError, nextRefreshAt, startSync, type MpSummary } from '../mpreports.js'
+import { getMpSummary, isSyncing, syncError, startSync, type MpSummary } from '../mpreports.js'
 import { requireAdmin, requireUser, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { adjustmentsByMonth, getGoal, getInitialResult, getPipeline, setGoal, setInitialResult } from '../pipeline.js'
@@ -230,13 +230,11 @@ type BalanceReply =
       asOf: string
       updatedAt: string
       refreshing: boolean
-      /** Desde cuando se puede volver a actualizar (null = ya se puede). */
-      nextRefreshAt: string | null
       /** El ultimo intento de actualizar fallo: el saldo mostrado es el anterior. */
       failed: string | null
     }
   | { status: 'syncing' | 'disabled' }
-  | { status: 'none' | 'error'; nextRefreshAt: string | null; failed: string | null }
+  | { status: 'none' | 'error'; failed: string | null }
 
 const toReply = (s: MpSummary): BalanceReply => ({
   status: 'ok',
@@ -244,7 +242,6 @@ const toReply = (s: MpSummary): BalanceReply => ({
   asOf: s.asOf,
   updatedAt: s.updatedAt,
   refreshing: isSyncing(),
-  nextRefreshAt: isSyncing() ? null : nextRefreshAt(s),
   failed: syncError(),
 })
 
@@ -255,34 +252,23 @@ function balanceReply(): BalanceReply {
   if (summary) return toReply(summary)
   if (isSyncing()) return { status: 'syncing' }
   // Nunca se actualizo: 'none' invita a tocar "Actualizar"; si el ultimo intento fallo, 'error'.
-  return { status: canRetry() ? 'none' : 'error', nextRefreshAt: nextRefreshAt(null), failed: syncError() }
+  return { status: syncError() ? 'error' : 'none', failed: syncError() }
 }
 
 /**
- * Saldo disponible, leido de los reportes de Mercado Pago. Devuelve lo ultimo guardado y NUNCA pide un reporte por su
- * cuenta: eso lo hace solo POST /balance/refresh. Es solo lectura: nunca mueve plata.
+ * Saldo disponible, leido de los reportes de Mercado Pago. Devuelve lo ultimo guardado sin pedir nada: los reportes se
+ * piden a las 00:00 (ver `syncIfDue`) y con POST /balance/refresh. Es solo lectura: nunca mueve plata.
  */
 dashboardRouter.get('/balance', requireAdmin, (_req, res) => {
   res.json(balanceReply())
 })
 
 /**
- * El administrador pide actualizar el saldo: se piden los reportes en segundo plano (tardan unos minutos).
- * Como mucho una vez cada 24 horas; antes de eso responde 429 con desde cuando se puede.
+ * El administrador pide actualizar el saldo: se piden los reportes en segundo plano (tardan unos minutos). Sin limite de
+ * veces; si ya hay una actualizacion en curso no se pide otra.
  */
 dashboardRouter.post('/balance/refresh', requireAdmin, sameOrigin, (_req, res) => {
-  if (!mpEnabled()) {
-    res.json({ status: 'disabled' } satisfies BalanceReply)
-    return
-  }
-  if (!isSyncing()) {
-    const wait = nextRefreshAt(getMpSummary())
-    if (wait) {
-      res.status(429).json({ error: 'too_soon', nextRefreshAt: wait })
-      return
-    }
-    startSync()
-  }
+  startSync() // sin Mercado Pago o con una en curso no hace nada
   res.json(balanceReply())
 })
 

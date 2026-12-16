@@ -10,8 +10,7 @@ import { MpError, mpDownload, mpEnabled, mpRequest } from './mercadopago.js'
  *  - Ingresos de cada mes: lo que entro como "payment" (pagos, transferencias, dinero en cuenta).
  * Todo es de SOLO LECTURA sobre el dinero: solo se piden y descargan reportes. Los importes se guardan en centavos.
  * Un reporte tarda varios minutos en generarse, por eso corre en segundo plano y el resultado queda guardado.
- * NUNCA se pide solo: unicamente cuando un administrador toca "Actualizar" en el dashboard, y como mucho una vez cada
- * 24 horas (tras un fallo se puede reintentar a los 15 minutos).
+ * Se pide solo todos los dias a las 00:00 de Argentina, y tambien cada vez que un administrador toca "Actualizar".
  */
 
 db.exec(`
@@ -36,8 +35,6 @@ export interface MpSummary {
 
 const KEY = 'release'
 const DAY = 86_400_000
-/** Minimo entre dos actualizaciones correctas del saldo. */
-const REFRESH_EVERY_MS = DAY
 
 export const getMpSummary = (): MpSummary | null => {
   const row = db.prepare('SELECT value FROM mp_summary WHERE key = ?').get(KEY) as { value: string } | undefined
@@ -51,15 +48,6 @@ let lastFailure = 0
 let lastError: string | null = null
 /** Motivo del ultimo intento fallido (null si el ultimo salio bien): se muestra en el dashboard. */
 export const syncError = () => lastError
-/** Tras un fallo no se reintenta por 15 minutos (no insistir contra la API ni llenar el registro de errores). */
-export const canRetry = () => Date.now() - lastFailure > 15 * 60_000
-
-/** Desde cuando se puede volver a pedir el saldo (ISO), o null si ya se puede. */
-export function nextRefreshAt(s: MpSummary | null): string | null {
-  const after = Math.max(s ? Date.parse(s.updatedAt) + REFRESH_EVERY_MS : 0, lastFailure ? lastFailure + 15 * 60_000 : 0)
-  return after > Date.now() ? new Date(after).toISOString() : null
-}
-
 /* ---------- CSV ---------- */
 
 /** Divide una linea CSV respetando comillas. */
@@ -223,4 +211,23 @@ export function startSync(): void {
     .finally(() => {
       running = null
     })
+}
+
+/* ---------- Actualizacion diaria ---------- */
+
+/** Argentina es UTC-3 todo el ano (sin horario de verano): sus 00:00 son las 03:00 UTC. */
+const AR_OFFSET_MS = 3 * 3_600_000
+
+/** La ultima medianoche de Argentina anterior a `now` (milisegundos). */
+export const lastMidnight = (now: number) => Math.floor((now - AR_OFFSET_MS) / DAY) * DAY + AR_OFFSET_MS
+
+/**
+ * Actualiza si desde la ultima medianoche todavia no hubo una actualizacion correcta. Se llama cada pocos minutos, asi
+ * tambien recupera la del dia si el servidor estaba reiniciando o dormido a las 00:00. Tras un fallo espera una hora.
+ */
+export function syncIfDue(now = Date.now()): void {
+  const summary = getMpSummary()
+  if (summary && Date.parse(summary.updatedAt) >= lastMidnight(now)) return
+  if (now - lastFailure < 3_600_000) return
+  startSync()
 }

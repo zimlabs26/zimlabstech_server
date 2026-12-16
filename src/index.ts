@@ -31,6 +31,7 @@ import { subscriptionsRouter } from './routes/subscriptions.js'
 import { tasksRouter } from './routes/tasks.js'
 import { webhooksRouter } from './routes/webhooks.js'
 import { inlineScriptHashes, mountSite } from './site.js'
+import { syncIfDue } from './mpreports.js'
 
 const app = express()
 
@@ -199,6 +200,9 @@ setInterval(() => void sendBillingNotices(), 60 * 60 * 1000).unref()
 // Auditoria: la corrida de todo es a pedido o programada (cada dia, 7 dias, 15 dias o 1 mes); cada 15 minutos se mira si toca.
 setTimeout(() => void tickAuditSchedule(), 60_000).unref()
 setInterval(() => void tickAuditSchedule(), 15 * 60 * 1000).unref()
+// Saldo de Mercado Pago: todos los dias a las 00:00 de Argentina (se revisa cada 5 minutos, y al arrancar).
+setTimeout(() => syncIfDue(), 75_000).unref()
+setInterval(() => syncIfDue(), 5 * 60 * 1000).unref()
 
 app.listen(config.port, () => {
   console.log(`Server escuchando en http://localhost:${config.port}`)

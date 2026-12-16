@@ -173,8 +173,21 @@ dashboardRouter.get('/', (_req, res) => {
   // Plata que entro a Mercado Pago pero no es ganancia (aportes de los socios, dinero que entro y salio): se resta de ese mes.
   const adjustments = adjustmentsByMonth()
   const incomeOf = (m: string, fallback: number) => Math.max(0, (mpIncome[m] ?? fallback) - (adjustments[m] ?? 0))
+  // De lo cobrado, lo que es mantenimiento: los cobros del debito automatico mensual (MP no informa de que es cada ingreso).
+  const maintBy = new Map(
+    (
+      db
+        .prepare(
+          `SELECT substr(p.paid_at, 1, 7) AS m, SUM(p.amount) AS total FROM payments p
+           JOIN subscriptions s ON s.id = p.subscription_id AND s.kind = 'maintenance'
+           WHERE p.status = 'paid' AND p.currency = 'ARS' AND substr(p.paid_at, 1, 7) BETWEEN ? AND ? GROUP BY m`,
+        )
+        .all(months[0], months[5]) as { m: string; total: number }[]
+    ).map((r) => [r.m, r.total]),
+  )
   const monthly = months.map((m) => ({
     month: m,
+    maintenance: Math.min(maintBy.get(m) ?? 0, incomeOf(m, paidBy.get(m) ?? 0)),
     // Los ingresos salen de los reportes de Mercado Pago (todo lo que entro: pagos y transferencias); sin datos, de los pagos del CRM.
     paid: incomeOf(m, paidBy.get(m) ?? 0),
     expected: dueBy.get(m) ?? 0,

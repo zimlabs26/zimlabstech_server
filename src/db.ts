@@ -336,6 +336,18 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_client_services_client ON client_services(client_id);
 `)
+// Hosting y dominio se sumaron despues: SQLite no deja cambiar un CHECK, asi que se rehace la tabla con las mismas filas.
+const servicesSql = (db.prepare(`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'client_services'`).get() as { sql: string }).sql
+if (!servicesSql.includes("'hosting'")) {
+  const columns = 'id, client_id, product, status, price, currency, discount_percent, discount_months, created_at'
+  db.transaction(() => {
+    db.exec(servicesSql.replace('client_services', 'client_services_new').replace("'maint_crm'))", "'maint_crm', 'hosting', 'domain'))"))
+    db.exec(`INSERT INTO client_services_new (${columns}) SELECT ${columns} FROM client_services`)
+    db.exec('DROP TABLE client_services')
+    db.exec('ALTER TABLE client_services_new RENAME TO client_services')
+    db.exec('CREATE INDEX IF NOT EXISTS idx_client_services_client ON client_services(client_id)')
+  })()
+}
 // Un descuento solo tiene sentido en un mantenimiento: si algun proyecto lo traia, vuelve a su precio de lista.
 if (!hadClientServices) {
   // Lo que ya estaba cargado: el plan de mantenimiento de cada cliente pasa a ser un servicio de mantenimiento

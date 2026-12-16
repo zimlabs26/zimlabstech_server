@@ -23,6 +23,10 @@ export interface Pipeline {
   counts: Record<PipelineState, number>
   /** Valor anual de los servicios por estado, en pesos. */
   value: Record<PipelineState, number>
+  /** La parte de `value` que es mantenimiento (12 meses); el resto son proyectos (pago unico). */
+  maintenance: Record<PipelineState, number>
+  /** La parte de `value` que es hosting y dominio (precio cargado a mano). */
+  hosting: Record<PipelineState, number>
   /** Lo mismo para servicios cotizados en dolares (no se mezcla con pesos): solo para avisar que existen. */
   valueUsd: Record<PipelineState, number>
 }
@@ -45,9 +49,9 @@ const zero = (): Record<PipelineState, number> => ({ client: 0, proposal: 0, pro
  * tiene descuento, los primeros `discount_months` meses (o todo el ano si no tiene fin) se cobran con el descuento.
  */
 export function annualValue(s: { product: string; price: number; discount_percent: number; discount_months: number | null }): number {
-  if (!s.product.startsWith('maint_')) return s.price
-  const months = s.discount_months === null ? 12 : Math.min(12, s.discount_months)
   const discounted = Math.round((s.price * (100 - s.discount_percent)) / 100)
+  if (!s.product.startsWith('maint_')) return discounted
+  const months = s.discount_months === null ? 12 : Math.min(12, s.discount_months)
   return discounted * months + s.price * (12 - months)
 }
 
@@ -61,6 +65,8 @@ export function getPipeline(): Pipeline {
 
   const counts = zero()
   const value = zero()
+  const maintenance = zero()
+  const hosting = zero()
   const valueUsd = zero()
   const stateOf = new Map<number, PipelineState>()
 
@@ -73,11 +79,15 @@ export function getPipeline(): Pipeline {
     if (r.status && r.product && r.price !== null) {
       const annual = annualValue({ product: r.product, price: r.price, discount_percent: r.discount_percent ?? 0, discount_months: r.discount_months })
       if (r.currency === 'USD') valueUsd[r.status] += annual
-      else value[r.status] += annual
+      else {
+        value[r.status] += annual
+        if (r.product.startsWith('maint_')) maintenance[r.status] += annual
+        if (r.product === 'hosting' || r.product === 'domain') hosting[r.status] += annual
+      }
     }
   }
   for (const state of stateOf.values()) counts[state]++
-  return { counts, value, valueUsd }
+  return { counts, value, maintenance, hosting, valueUsd }
 }
 
 /* ---------- Objetivo anual ---------- */

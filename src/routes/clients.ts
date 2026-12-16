@@ -49,7 +49,7 @@ const columns =
 const countries = ['AR', 'BO', 'BR', 'CL', 'CO', 'CR', 'CU', 'DO', 'EC', 'SV', 'GT', 'HT', 'HN', 'MX', 'NI', 'PA', 'PY', 'PE', 'PR', 'UY', 'VE', 'US'] as const
 
 /** Lo que se le vende a un cliente: los proyectos y los mantenimientos de la tabla de precios. */
-const serviceProducts = ['landing', 'page', 'crmb', 'crmf', 'store', 'app', 'maint_page', 'maint_store', 'maint_crmb', 'maint_crm'] as const
+const serviceProducts = ['landing', 'page', 'crmb', 'crmf', 'store', 'app', 'maint_page', 'maint_store', 'maint_crmb', 'maint_crm', 'hosting', 'domain'] as const
 type ServiceProduct = (typeof serviceProducts)[number]
 /** Estado de cada servicio: posible cliente, propuesta enviada, cliente o rechazado. */
 const serviceStatuses = ['prospect', 'proposal', 'client', 'rejected'] as const

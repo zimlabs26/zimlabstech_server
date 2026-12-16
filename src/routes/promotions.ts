@@ -130,7 +130,8 @@ promotionsRouter.get('/', (_req, res) => {
 /** Cambia precios de lista. `null` = volver al precio por defecto de la web. */
 promotionsRouter.put('/prices', sameOrigin, limiter, (req, res) => {
   const parsed = z
-    .object({ prices: z.record(z.enum(PRODUCTS), z.number().int().min(100).max(100_000_000_00).nullable()) })
+    // partialRecord: llegan solo los precios que se cambian (z.record exigiria los diez juntos).
+    .object({ prices: z.partialRecord(z.enum(PRODUCTS), z.number().int().min(100).max(100_000_000_00).nullable()) })
     .safeParse(req.body)
   if (!parsed.success) return bad(res, parsed.error.issues)
   db.transaction(() => {

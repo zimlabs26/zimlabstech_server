@@ -14,6 +14,7 @@ export type RealtimeType =
   | 'admins' // cambio la lista de administradores (solo administradores)
   | 'audits' // cambio la lista de auditoria o el estado de alguna entrada (todos los usuarios)
   | 'profile' // cambio el perfil, el idioma o el tema de la cuenta
+  | 'prices' // cambio un precio de lista (todos los usuarios)
   | 'sessions' // cambiaron las sesiones abiertas de la cuenta
   | 'session-ended' // esta sesion se cerro (cuenta suspendida, baneada, eliminada o sesion revocada)
 

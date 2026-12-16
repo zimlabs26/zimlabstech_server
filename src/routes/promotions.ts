@@ -4,6 +4,7 @@ import type { SessionUser } from '../auth/sessions.js'
 import { db } from '../db.js'
 import { requireAdmin, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
+import { emit } from '../realtime.js'
 
 /**
  * Precios y promociones de la web.
@@ -145,6 +146,7 @@ promotionsRouter.put('/prices', sameOrigin, limiter, (req, res) => {
       }
     }
   })()
+  emit('prices', { exceptCid: res.locals.cid }) // las demas pantallas se ponen al dia solas
   res.json(snapshot())
 })
 

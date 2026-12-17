@@ -61,6 +61,7 @@ const columns =
 interface Layer {
   status: AuditStatus | null
   alerts: string[]
+  info?: Record<string, string>
   ms: number | null
 }
 /** Las tres capas de un CRM o tienda: la web que usa la gente, el servidor y la base de datos. */
@@ -110,6 +111,7 @@ const toService = (r: AuditRow, kind: Kind) => {
     status: res?.status ?? null,
     /** En CRM y tienda cada alerta lleva el origen: "app:" (frontend) o "srv:" (servidor y base de datos). */
     alerts: res?.alerts ?? [],
+    info: res?.info ?? {},
     detail: res?.detail ?? '',
     httpStatus: res?.httpStatus ?? null,
     responseMs: res?.responseMs ?? null,
@@ -255,6 +257,7 @@ function merge(app: CheckResult | null, server: CheckResult, extra: CheckResult[
   const layerOf = (r: CheckResult, alerts: string[]): Layer => ({
     status: alerts.some((a) => r.severe.includes(a)) ? 'red' : alerts.length ? 'yellow' : 'green',
     alerts,
+    info: Object.fromEntries(alerts.map((a) => [a, r.info[a]]).filter(([, v]) => v)),
     ms: r.responseMs,
   })
   const DB_ALERTS = ['db_failed', 'no_db_check']
@@ -272,7 +275,7 @@ function merge(app: CheckResult | null, server: CheckResult, extra: CheckResult[
   const layers: Layers = {
     app: app ? layerOf(app, app.alerts) : null,
     server: layerOf(server, serverAlerts),
-    db: { status: dbStatus, alerts: dbAlerts, ms: null },
+    db: { status: dbStatus, alerts: dbAlerts, info: Object.fromEntries(dbAlerts.map((a) => [a, server.info[a]]).filter(([, v]) => v)), ms: null },
     extra: extra.map((r) => layerOf(r, r.alerts)),
   }
   return {
@@ -285,6 +288,7 @@ function merge(app: CheckResult | null, server: CheckResult, extra: CheckResult[
     sslExpiresOn: ssl,
     checks: { passed: parts.reduce((n, p) => n + p.r.checks.passed, 0), total: parts.reduce((n, p) => n + p.r.checks.total, 0) },
     severe: parts.flatMap((p) => p.r.severe.map((alert) => `${p.tag}:${alert}`)),
+    info: Object.fromEntries(parts.flatMap((p) => Object.entries(p.r.info).map(([alert, v]) => [`${p.tag}:${alert}`, v]))),
   }
 }
 

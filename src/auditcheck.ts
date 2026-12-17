@@ -39,6 +39,8 @@ export interface CheckResult {
   checks: { passed: number; total: number }
   /** Las alertas que son graves (rojo); las demas son avisos (amarillo). */
   severe: string[]
+  /** El dato exacto de cada alerta (direccion, codigo, archivo, mensaje del servidor...), por codigo de alerta. */
+  info: Record<string, string>
 }
 
 const TIMEOUT_MS = 8_000
@@ -202,7 +204,41 @@ function errorCode(error: unknown): string {
 
 const day = (d: Date) => d.toISOString().slice(0, 10)
 
-const fail = (code: string, detail: string): CheckResult => ({
+/** El dato exacto se muestra a quien use el CRM: se recorta y se ocultan claves que un mensaje de error pueda traer. */
+const clean = (text: string) =>
+  text
+    .replace(/(\/\/)[^/\s:@]+:[^/\s@]+@/g, '$1***@')
+    .replace(/((?:password|passwd|pwd|secret|token|api[_-]?key|authorization)["']?\s*[:=]\s*(?:bearer\s+)?)["']?[^\s"',&}]+/gi, '$1***')
+    .replace(/[A-Za-z0-9_-]{40,}/g, '***')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300)
+
+/** Lo que dijo el servidor al fallar: el mensaje de su JSON, o el comienzo del texto. */
+function messageOf(body: string): string {
+  try {
+    const json = JSON.parse(body) as { error?: unknown; message?: unknown; db?: { error?: unknown; message?: unknown } }
+    const found = [json?.db?.error, json?.db?.message, json?.error, json?.message].find((v) => typeof v === 'string' && v)
+    return typeof found === 'string' ? found : ''
+  } catch {
+    return body.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').trim().slice(0, 200)
+  }
+}
+
+/** "direccion → HTTP 500 · mensaje". La direccion va sin parametros. */
+const answer = (url: URL, hop: { status: number; body: string }, withMessage = true) => {
+  const message = withMessage ? messageOf(hop.body) : ''
+  return `${url.origin}${url.pathname} → HTTP ${hop.status}${message ? ` · ${message}` : ''}`
+}
+
+/** "direccion → ENOTFOUND: getaddrinfo ENOTFOUND empresa.com" */
+const broke = (url: URL, error: unknown) => {
+  const e = error as { code?: unknown; message?: string }
+  return `${url.origin}${url.pathname} → ${[e?.code, e?.message].filter(Boolean).join(': ')}`
+}
+
+const fail = (code: string, detail: string, info = detail): CheckResult => ({
+  info: { [code]: clean(info) },
   status: 'red', alerts: [code], detail, httpStatus: null, responseMs: null, sslExpiresOn: null, checks: { passed: 0, total: 1 }, severe: [code],
 })
 
@@ -246,7 +282,7 @@ export async function checkRoute(rawUrl: string): Promise<CheckResult> {
     hop = await request(url, true)
   } catch (error) {
     const code = errorCode(error)
-    return fail(code, String((error as { code?: unknown })?.code ?? code).slice(0, 80))
+    return fail(code, String((error as { code?: unknown })?.code ?? code).slice(0, 80), broke(url, error))
   }
   let ok: unknown
   try {
@@ -271,6 +307,7 @@ export async function checkRoute(rawUrl: string): Promise<CheckResult> {
     sslExpiresOn: null,
     checks: { passed: alert ? 0 : 1, total: 1 },
     severe: alert && red ? [alert] : [],
+    info: alert ? { [alert]: clean(alert === 'slow' ? `${url.origin}${url.pathname} → ${hop.ms} ms (> ${SLOW_MS} ms)` : answer(url, hop)) } : {},
   }
 }
 
@@ -301,26 +338,37 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
     }
   } catch (error) {
     const code = errorCode(error)
-    return fail(code, String((error as { code?: unknown })?.code ?? (error as Error)?.message ?? code).slice(0, 80))
+    return fail(code, String((error as { code?: unknown })?.code ?? (error as Error)?.message ?? code).slice(0, 80), broke(url, error))
   }
 
   /** Cada control: si salio bien, y si no, que alerta deja y si es grave (rojo) o solo un aviso (amarillo). */
-  const checks: { ok: boolean; alert?: string; red?: boolean }[] = []
-  const check = (ok: boolean, alert?: string, red = false) => checks.push({ ok, alert, red })
+  const checks: { ok: boolean; alert?: string; red?: boolean; info?: string }[] = []
+  const check = (ok: boolean, alert?: string, red = false, info = '') => checks.push({ ok, alert, red, info })
 
   // Lo que se pide aparte, todo a la vez: ruta de salud del CRM, o robots, sitemap, subida de http a https y archivos de la pagina.
   const httpTwin = new URL(url)
   httpTwin.protocol = 'http:'
   httpTwin.port = ''
   const settle = <T>(p: Promise<T>) => p.catch(() => null)
+  const healthUrlUsed = customHealth ?? new URL('/api/health', url)
+  let healthError: unknown = null
   const isHtml = /html/i.test(String(hop.headers['content-type'] ?? ''))
   const assets = kind !== 'crm' && hop.status < 400 && hop.body && isHtml ? assetsOf(hop.body, url) : []
   const [health, robots, sitemap, twin, assetResults, services] = await Promise.all([
-    kind === 'crm' ? settle(request(customHealth ?? new URL('/api/health', url), true)) : null,
+    kind === 'crm' ? request(healthUrlUsed, true).catch((error) => ((healthError = error), null)) : null,
     kind === 'page' ? settle(request(new URL('/robots.txt', url))) : null,
     kind === 'page' ? settle(request(new URL('/sitemap.xml', url))) : null,
     url.protocol === 'https:' ? settle(request(new URL('/', httpTwin))) : null,
-    Promise.all(assets.map(async (a) => ({ critical: a.critical, ok: !!(await settle(request(a.url)).then((h) => h && h.status < 400)) }))),
+    Promise.all(
+      assets.map(async (a) => {
+        try {
+          const h = await request(a.url)
+          return { critical: a.critical, ok: h.status < 400, why: `${a.url.pathname} → HTTP ${h.status}` }
+        } catch (error) {
+          return { critical: a.critical, ok: false, why: `${a.url.pathname} → ${errorCode(error)}` }
+        }
+      }),
+    ),
     kind === 'crm' ? settle(request(new URL('/api/health/services', url), true)) : null,
   ])
 
@@ -328,16 +376,20 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
   const healthOk = kind === 'crm' && !!health && health.status >= 200 && health.status < 300
   // El servidor de un CRM puede no tener nada en la raiz (404): si su ruta de salud responde, esta bien.
   const rootOk = hop.status < 400 || (kind === 'crm' && hop.status < 500 && healthOk)
-  if (hop.status >= 500) check(false, 'http_5xx', true)
-  else if (hop.status === 401 || hop.status === 403) check(false, 'auth_required')
-  else if (hop.status >= 400 && !rootOk) check(false, 'http_4xx', true)
-  else if (hop.status >= 300 && hop.status < 400) check(false, 'redirect_loop')
+  const where = `${url.origin}${url.pathname}`
+  if (hop.status >= 500) check(false, 'http_5xx', true, answer(url, hop))
+  else if (hop.status === 401 || hop.status === 403) check(false, 'auth_required', false, answer(url, hop))
+  else if (hop.status >= 400 && !rootOk) check(false, 'http_4xx', true, answer(url, hop))
+  else if (hop.status >= 300 && hop.status < 400) check(false, 'redirect_loop', false, `${where} → HTTP ${hop.status} → ${hop.location}`)
   else check(true)
 
-  check(hop.ms <= SLOW_MS, 'slow')
-  check(url.protocol === 'https:', 'no_https')
-  if (hop.certExpires) check(Math.floor((hop.certExpires.getTime() - Date.now()) / 86_400_000) > SSL_WARN_DAYS, 'ssl_expiring')
-  check(!(redirects > 0 && url.hostname !== first.hostname), 'redirect_host')
+  check(hop.ms <= SLOW_MS, 'slow', false, `${where} → ${hop.ms} ms (> ${SLOW_MS} ms)`)
+  check(url.protocol === 'https:', 'no_https', false, where)
+  if (hop.certExpires) {
+    const left = Math.floor((hop.certExpires.getTime() - Date.now()) / 86_400_000)
+    check(left > SSL_WARN_DAYS, 'ssl_expiring', false, `${url.hostname} → ${day(hop.certExpires)} (${left} d)`)
+  }
+  check(!(redirects > 0 && url.hostname !== first.hostname), 'redirect_host', false, `${first.hostname} → ${url.hostname}`)
 
   const reachable = hop.status < 400 && rootOk
   if (kind === 'crm') {
@@ -353,14 +405,14 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
         /* no es el JSON de un CRM de Zimlabs: la base queda sin informar */
       }
     }
-    if (!health) check(false, 'health_failed', true)
-    else if (health.status === 404) check(false, 'no_health')
+    if (!health) check(false, 'health_failed', true, broke(healthUrlUsed, healthError))
+    else if (health.status === 404) check(false, 'no_health', false, answer(healthUrlUsed, health))
     else if (dbState === 'failed') {
       check(true) // el servidor contesta...
-      check(false, 'db_failed', true) // ...pero su base de datos no
+      check(false, 'db_failed', true, answer(healthUrlUsed, health)) // ...pero su base de datos no
     } else {
-      check(healthOk, 'health_failed', true)
-      if (healthOk) check(dbState === 'ok', 'no_db_check') // un servidor viejo no informa el estado de su base de datos
+      check(healthOk, 'health_failed', true, answer(healthUrlUsed, health))
+      if (healthOk) check(dbState === 'ok', 'no_db_check', false, answer(healthUrlUsed, health, false)) // un servidor viejo no informa el estado de su base de datos
     }
     // Pagos, correo y envios: solo si el servidor los informa en /api/health/services (si no tiene la ruta, no se evalua).
     try {
@@ -375,31 +427,37 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
   } else if (reachable && hop.body && isHtml) {
     /* ---- Pagina: el contenido ---- */
     const html = hop.body
-    check(/<title[^>]*>\s*[^<\s][^<]*<\/title>/i.test(html), 'no_title')
+    check(/<title[^>]*>\s*[^<\s][^<]*<\/title>/i.test(html), 'no_title', false, `${where} → <title>`)
     const text = textOf(html)
-    check(html.length >= 300 && text.length >= 20, 'empty_page', true)
-    check(!/(application error|internal server error|bad gateway|service unavailable|fatal error|stack trace|cannot get \/|error establishing a database connection)/i.test(text.slice(0, 3000)), 'error_page', true)
-    check(/<meta[^>]+name=["']viewport["']/i.test(html), 'no_viewport')
-    if (url.protocol === 'https:') check(!/<(?:script|img|link|iframe)\b[^>]*\b(?:src|href)=["']http:\/\//i.test(html), 'mixed_content')
+    check(html.length >= 300 && text.length >= 20, 'empty_page', true, `${where} → HTML ${html.length}, texto ${text.length}`)
+    const errorText = /(application error|internal server error|bad gateway|service unavailable|fatal error|stack trace|cannot get \/|error establishing a database connection).{0,120}/i.exec(text.slice(0, 3000))
+    check(!errorText, 'error_page', true, `${where} → "${errorText?.[0] ?? ''}"`)
+    check(/<meta[^>]+name=["']viewport["']/i.test(html), 'no_viewport', false, `${where} → <meta name="viewport">`)
+    if (url.protocol === 'https:') {
+      const mixed = /<(?:script|img|link|iframe)\b[^>]*\b(?:src|href)=["'](http:\/\/[^"'?]+)/i.exec(html)
+      check(!mixed, 'mixed_content', false, mixed?.[1] ?? '')
+    }
     if (assetResults.length) {
       const broken = assetResults.filter((r) => !r.ok)
-      check(broken.length === 0, 'broken_assets', broken.some((r) => r.critical))
+      check(broken.length === 0, 'broken_assets', broken.some((r) => r.critical), broken.map((r) => r.why).join(' · '))
     }
     // robots.txt y sitemap.xml son de una pagina publica: el frontend de un CRM o tienda no los necesita.
     if (kind === 'page') {
-      check(!!robots && robots.status === 200, 'no_robots')
-      check(!!sitemap && sitemap.status === 200, 'no_sitemap')
+      check(!!robots && robots.status === 200, 'no_robots', false, `${url.origin}/robots.txt → ${robots ? `HTTP ${robots.status}` : '✕'}`)
+      check(!!sitemap && sitemap.status === 200, 'no_sitemap', false, `${url.origin}/sitemap.xml → ${sitemap ? `HTTP ${sitemap.status}` : '✕'}`)
     }
     const encoding = String(hop.headers['content-encoding'] ?? '')
-    if (hop.body.length > 4_000) check(/gzip|br|deflate/.test(encoding), 'no_compression')
+    if (hop.body.length > 4_000) check(/gzip|br|deflate/.test(encoding), 'no_compression', false, `${where} → ${Math.round(hop.body.length / 1024)} KB, content-encoding: ${encoding || '—'}`)
   }
 
   /* ---- Seguridad (https) y subida de http a https: los dos tipos ---- */
   if (url.protocol === 'https:' && reachable) {
-    check(!!hop.headers['strict-transport-security'], 'no_hsts')
-    check(!!hop.headers['x-content-type-options'] && !!(hop.headers['x-frame-options'] || /frame-ancestors/i.test(String(hop.headers['content-security-policy'] ?? ''))), 'no_security_headers')
+    check(!!hop.headers['strict-transport-security'], 'no_hsts', false, `${where} → − strict-transport-security`)
+    const framed = !!(hop.headers['x-frame-options'] || /frame-ancestors/i.test(String(hop.headers['content-security-policy'] ?? '')))
+    const missing = [!hop.headers['x-content-type-options'] && 'x-content-type-options', !framed && 'x-frame-options / frame-ancestors'].filter(Boolean)
+    check(!missing.length, 'no_security_headers', false, `${where} → − ${missing.join(', − ')}`)
     // Si nadie escucha en http (error), esta bien: no hay nada que redirigir.
-    if (twin) check(twin.status >= 300 && twin.status < 400 && /^https:/i.test(twin.location ?? ''), 'no_https_redirect')
+    if (twin) check(twin.status >= 300 && twin.status < 400 && /^https:/i.test(twin.location ?? ''), 'no_https_redirect', false, `http://${url.hostname}/ → HTTP ${twin.status}${twin.location ? ` → ${twin.location}` : ''}`)
   }
 
   const failed = checks.filter((c) => !c.ok)
@@ -412,5 +470,6 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
     sslExpiresOn: hop.certExpires ? day(hop.certExpires) : null,
     checks: { passed: checks.length - failed.length, total: checks.length },
     severe: [...new Set(failed.filter((c) => c.red).map((c) => c.alert).filter((a): a is string => !!a))],
+    info: Object.fromEntries(failed.filter((c) => c.alert && c.info).map((c) => [c.alert!, clean(c.info!)])),
   }
 }

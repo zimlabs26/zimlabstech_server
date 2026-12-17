@@ -1,4 +1,5 @@
 import { db } from './db.js'
+import { arDate } from './time.js'
 
 /**
  * Pipeline comercial: en que estado esta cada cliente y cuanta plata hay en cada estado, para compararla con el
@@ -41,6 +42,7 @@ interface ServiceRow {
   discount_percent: number | null
   discount_months: number | null
   sold_at: string | null
+  year: number | null
   created_at: string
 }
 
@@ -48,29 +50,34 @@ const zero = (): Record<PipelineState, number> => ({ client: 0, proposal: 0, pro
 
 /**
  * Valor de un servicio en un ano; null = no le corresponde a ese ano.
- *  - Vendido: un proyecto cuenta solo en el ano de la venta; un mantenimiento, los meses de cada ano desde que se vendio.
- *  - Abierto (propuesta o posible cliente): de este ano en adelante; rechazado: solo este ano.
+ *  - Vendido: un proyecto cuenta solo en el ano de la venta; un mantenimiento, los meses de cada ano desde que se vendio;
+ *    hosting y dominio, en el ano de la venta y en cada renovacion anual (al precio sin descuento).
+ *  - Sin vender (propuesta, posible cliente o rechazado): solo en el ano de la oportunidad (`opportunityYear`).
  * El descuento de un mantenimiento corre desde el primer mes; sin `discount_months` no tiene fin.
  */
 export function yearValue(
-  s: { product: string; status: PipelineState; price: number; discount_percent: number; discount_months: number | null; since: string },
+  s: { product: string; status: PipelineState; price: number; discount_percent: number; discount_months: number | null; since: string; opportunityYear?: number | null },
   year: number,
   now = new Date(),
 ): number | null {
-  const current = now.getUTCFullYear()
+  const today = arDate(now)
+  const current = Number(today.slice(0, 4))
   const maint = s.product.startsWith('maint_')
+  const renews = s.product === 'hosting' || s.product === 'domain'
   const discounted = Math.round((s.price * (100 - s.discount_percent)) / 100)
   let from = 0 // primer mes del ano que cuenta (0 = enero)
   let before = 0 // meses de servicio anteriores a ese
   if (s.status === 'client') {
-    const sold = new Date(s.since)
-    const soldYear = sold.getUTCFullYear()
-    if (year < soldYear || (!maint && year !== soldYear)) return null
-    if (year === soldYear) from = sold.getUTCMonth()
-    else before = (year - soldYear) * 12 - sold.getUTCMonth()
+    const sold = arDate(new Date(s.since))
+    const soldYear = Number(sold.slice(0, 4))
+    const soldMonth = Number(sold.slice(5, 7)) - 1
+    if (year < soldYear || (!maint && !renews && year !== soldYear)) return null
+    if (renews && year > soldYear) return s.price
+    if (year === soldYear) from = soldMonth
+    else before = (year - soldYear) * 12 - soldMonth
   } else {
-    if (year < current || (s.status === 'rejected' && year !== current)) return null
-    if (year === current) from = now.getUTCMonth()
+    if (year !== (s.opportunityYear ?? Number(arDate(new Date(s.since)).slice(0, 4)))) return null
+    if (year === current) from = Number(today.slice(5, 7)) - 1
   }
   if (!maint) return discounted
   const months = 12 - from
@@ -81,7 +88,7 @@ export function yearValue(
 export function getPipeline(year: number): Pipeline {
   const rows = db
     .prepare(
-      `SELECT c.id AS client_id, c.prospect, c.created_at, s.product, s.status, s.price, s.currency, s.discount_percent, s.discount_months, s.sold_at
+      `SELECT c.id AS client_id, c.prospect, c.created_at, s.product, s.status, s.price, s.currency, s.discount_percent, s.discount_months, s.sold_at, s.year
        FROM clients c LEFT JOIN client_services s ON s.client_id = c.id`,
     )
     .all() as unknown as ServiceRow[]
@@ -92,7 +99,6 @@ export function getPipeline(year: number): Pipeline {
   const hosting = zero()
   const valueUsd = zero()
   const stateOf = new Map<number, PipelineState>()
-  const current = new Date().getUTCFullYear()
 
   for (const r of rows) {
     // Cliente sin servicios cargados: vale lo que dice su ficha (posible cliente o cliente).
@@ -100,11 +106,15 @@ export function getPipeline(year: number): Pipeline {
     let amount: number | null = null
     if (r.status && r.product && r.price !== null) {
       amount = yearValue(
-        { product: r.product, status: r.status, price: r.price, discount_percent: r.discount_percent ?? 0, discount_months: r.discount_months, since: r.sold_at ?? r.created_at },
+        { product: r.product, status: r.status, price: r.price, discount_percent: r.discount_percent ?? 0, discount_months: r.discount_months, since: r.sold_at ?? r.created_at, opportunityYear: r.year },
         year,
       )
       if (amount === null) continue
-    } else if (year < (own === 'client' ? new Date(r.created_at).getUTCFullYear() : current)) continue
+    } else {
+      // Sin servicios: un cliente cuenta desde que se cargo; un posible cliente, solo en ese ano.
+      const loaded = Number(arDate(new Date(r.created_at)).slice(0, 4))
+      if (own === 'client' ? year < loaded : year !== loaded) continue
+    }
 
     const state = stateOf.get(r.client_id)
     if (!state || rank[own] > rank[state]) stateOf.set(r.client_id, own)

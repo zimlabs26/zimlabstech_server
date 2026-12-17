@@ -32,7 +32,12 @@ export interface MpSummary {
   /** Rendimientos de la cuenta por mes, en centavos (aparte de los ingresos). */
   yields: Record<string, number>
   updatedAt: string
+  /** Primer mes (AAAA-MM) desde el que se guardo el historial completo. Falta en lo guardado antes. */
+  since?: string
 }
+
+/** La empresa arranco en 2026: la primera vez se piden los reportes desde ahi. */
+const FIRST_MONTH = '2026-01'
 
 const KEY = 'release'
 const DAY = 86_400_000
@@ -151,9 +156,16 @@ async function ensureConfig(): Promise<void> {
 
 const iso = (d: Date) => d.toISOString().replace(/\.\d+Z$/, 'Z')
 
-/** Tramos seguidos, sin solaparse, de menos de 90 dias, desde el primer dia del mes de hace 5 meses hasta ahora. */
-function windows(now: Date): [Date, Date][] {
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)
+/**
+ * Los reportes nuevos solo cubren desde `from`: los meses anteriores se conservan de lo ya guardado y los de `from` en
+ * adelante se reemplazan.
+ */
+export const mergeMonths = (old: Record<string, number>, fresh: Record<string, number>, from: string): Record<string, number> =>
+  Object.fromEntries([...Object.entries(old).filter(([m]) => m < from), ...Object.entries(fresh).filter(([m]) => m >= from)])
+
+/** Tramos seguidos, sin solaparse, de menos de 90 dias, desde el primer dia del mes `from` hasta ahora. */
+function windows(now: Date, from: string): [Date, Date][] {
+  const start = Date.UTC(Number(from.slice(0, 4)), Number(from.slice(5, 7)) - 1, 1)
   const out: [Date, Date][] = []
   for (let begin = start; begin < now.getTime(); ) {
     const end = Math.min(begin + 84 * DAY - 1000, now.getTime())
@@ -181,9 +193,23 @@ async function fetchReport(begin: Date, end: Date): Promise<string> {
 async function run(): Promise<void> {
   await ensureConfig()
   const now = new Date()
-  const parts = windows(now)
+  const previous = getMpSummary()
+  const recent = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1)).toISOString().slice(0, 7)
   // Los tramos se piden juntos: cada uno tarda unos minutos y asi se generan en paralelo.
-  const reports = await Promise.all(parts.map(([b, e]) => fetchReport(b, e).then(parseReleaseCsv)))
+  const fetchFrom = (month: string) => Promise.all(windows(now, month).map(([b, e]) => fetchReport(b, e).then(parseReleaseCsv)))
+  let from = previous?.since || recent < FIRST_MONTH ? recent : FIRST_MONTH
+  let since = previous?.since ?? from
+  let reports: ParsedReport[]
+  try {
+    reports = await fetchFrom(from)
+  } catch (error) {
+    // Si Mercado Pago no entrega el historial viejo, igual se actualiza lo reciente; el historial se reintenta despues.
+    if (from === recent) throw error
+    captureError(error, { kind: 'mercadopago', message: 'No se pudo traer el historial de ingresos; se actualizan los ultimos meses', alert: false })
+    from = recent
+    since = ''
+    reports = await fetchFrom(from)
+  }
   const income: Record<string, number> = {}
   const yields: Record<string, number> = {}
   for (const r of reports) {
@@ -193,7 +219,14 @@ async function run(): Promise<void> {
   // Un tramo sin movimientos puede no traer saldo: vale el ultimo que si lo trae. Sin ninguno es un fallo, no un cero.
   const balance = reports.map((r) => r.balance).filter((b) => b !== null).at(-1)
   if (balance === undefined) throw new Error('Los reportes de Mercado Pago no traen el saldo')
-  const summary: MpSummary = { balance, asOf: iso(now), income, yields, updatedAt: new Date().toISOString() }
+  const summary: MpSummary = {
+    balance,
+    asOf: iso(now),
+    income: mergeMonths(previous?.income ?? {}, income, from),
+    yields: mergeMonths(previous?.yields ?? {}, yields, from),
+    updatedAt: new Date().toISOString(),
+    since: since || undefined,
+  }
   db.prepare(
     "INSERT INTO mp_summary (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
   ).run(KEY, JSON.stringify(summary))

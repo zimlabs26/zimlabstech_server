@@ -8,7 +8,7 @@ import { cancelPreapproval, createPreapproval, MpError, mpEnabled } from '../mer
 import { requireAdmin, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { emit } from '../realtime.js'
-import { categoryFor, planOfService, planRank } from './clients.js'
+import { maintenanceOf } from '../sales.js'
 
 export const subscriptionsRouter = Router()
 
@@ -25,30 +25,6 @@ interface ClientRow {
   maintenance_plan: string | null
   maintenance_price: number | null
   maintenance_currency: 'ARS' | 'USD'
-}
-
-/** Mantenimiento del que sale el importe del debito: el cliente (o el que esta por serlo) con el plan mas alto. */
-interface MaintenanceService {
-  product: string
-  status: string
-  price: number
-  currency: 'ARS' | 'USD'
-}
-
-/**
- * El mantenimiento que se cobra por debito automatico. Sale de los SERVICIOS del cliente (un servicio recien agregado
- * queda como "posible cliente" o "propuesta" y igual se puede activar). Prefiere el que ya es "cliente" y, entre
- * varios, el de plan mas alto. Los rechazados no cuentan.
- */
-function maintenanceOf(clientId: number): MaintenanceService | undefined {
-  const rows = db
-    .prepare(
-      `SELECT product, status, price, currency FROM client_services
-       WHERE client_id = ? AND product LIKE 'maint\\_%' ESCAPE '\\' AND status != 'rejected'`,
-    )
-    .all(clientId) as unknown as MaintenanceService[]
-  const rank = (s: MaintenanceService) => (s.status === 'client' ? 10 : 0) + (planRank[planOfService[s.product as keyof typeof planOfService]!] ?? 0)
-  return rows.sort((a, b) => rank(b) - rank(a))[0]
 }
 
 /** Cuotas permitidas en un pago en cuotas. */
@@ -89,16 +65,17 @@ subscriptionsRouter.post('/', sameOrigin, limiter, async (req, res, next) => {
   const promoSchema = z
     .object({
       percent: z.number().int().min(1).max(90),
-      promoMonths: z.number().int().min(1).max(120),
+      promoMonths: z.number().int().min(1).max(120).nullish().transform((v) => v ?? null),
       /** Solo lo manda la web vieja; la nueva manda `termMonths` aparte. */
       termMonths: z.number().int().min(2).max(120).optional(),
     })
+  // `promoMonths` vacio = el descuento no tiene fin.
   // `termMonths`: el periodo (contrato) en cobros; al cumplirse la suscripcion se da de baja. Sin el, no tiene fin.
   const body = z
     .object({ clientId, promo: promoSchema.optional(), termMonths: z.number().int().min(2).max(120).optional() })
     .refine((b) => {
       const term = b.termMonths ?? b.promo?.termMonths
-      return !b.promo || !term || b.promo.promoMonths <= term
+      return !b.promo?.promoMonths || !term || b.promo.promoMonths <= term
     }, { path: ['promo'] })
     .safeParse(req.body)
   if (!body.success) {
@@ -170,21 +147,13 @@ subscriptionsRouter.post('/', sameOrigin, limiter, async (req, res, next) => {
     const user = res.locals.user as SessionUser
     db.transaction(() => {
       db.prepare(
-        `INSERT INTO subscriptions (client_id, mp_id, status, amount, init_point, created_by, full_amount, promo_percent, promo_months, term_months)
-         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO subscriptions (client_id, mp_id, status, amount, init_point, created_by, full_amount, promo_percent, promo_months, term_months, product)
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         client.id, pre.id, firstCents, pre.init_point, user.id,
-        promo ? fullCents : null, promo?.percent ?? null, promo?.promoMonths ?? null, termMonths,
+        promo ? fullCents : null, promo?.percent ?? null, promo?.promoMonths ?? null, termMonths, service?.product ?? null,
       )
-      // Activar el debito es cerrar la venta del mantenimiento: el servicio pasa a "cliente" y la ficha toma su plan y precio
-      // (asi despues se puede editar al cliente sin que el debito quede sin precio).
-      const plan = service ? planOfService[service.product as keyof typeof planOfService] : undefined
-      if (service && plan && service.status !== 'client') {
-        db.prepare(`UPDATE client_services SET status = 'client' WHERE client_id = ? AND product = ?`).run(client.id, service.product)
-        db.prepare(
-          `UPDATE clients SET maintenance_plan = ?, maintenance_price = ?, maintenance_currency = ?, category = ?, prospect = 0 WHERE id = ?`,
-        ).run(plan, service.price, service.currency, categoryFor(plan), client.id)
-      }
+      // La venta se cierra recien cuando el cliente activa el debito (billing.ts).
     })()
 
     emit('clients', { exceptCid: res.locals.cid })
@@ -292,11 +261,6 @@ async function createInstallments(req: import('express').Request, res: import('e
            VALUES (?, ?, 'pending', ?, ?, ?, ?, 'installments', ?)`,
         )
         .run(client.id, pre.id, cuota, pre.init_point, user.id, installments, product)
-      // Pagar el servicio es cerrar su venta: pasa a "cliente".
-      if (service.status !== 'client') {
-        db.prepare(`UPDATE client_services SET status = 'client' WHERE client_id = ? AND product = ?`).run(client.id, product)
-        db.prepare('UPDATE clients SET prospect = 0 WHERE id = ?').run(client.id)
-      }
       return Number(inserted.lastInsertRowid)
     })()
 

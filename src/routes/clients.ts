@@ -5,9 +5,11 @@ import { discounted, hasLiveSubscription, liveInstallments, liveSubscription, to
 import { clientCode, clientSearchText, db, fillClientCodes, normalizeText } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { mpEnabled, updatePreapprovalAmount } from '../mercadopago.js'
-import { requireUser, sameOrigin } from '../middleware/guards.js'
+import { requireAdmin, requireUser, sameOrigin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { emit } from '../realtime.js'
+import { categoryFor, planOfService, planRank, plans, type Category, type Plan } from '../sales.js'
+import { arDate } from '../time.js'
 
 export const clientsRouter = Router()
 
@@ -15,14 +17,9 @@ export const clientsRouter = Router()
 clientsRouter.use(requireUser)
 
 const categories = ['bronze', 'silver', 'gold', 'diamond'] as const
-type Category = (typeof categories)[number]
 
 // Planes de mantenimiento (los mismos de la web) y la categoria que le corresponde a cada uno.
 // Sin plan, el cliente queda en bronce. La categoria NUNCA llega desde el cliente HTTP: siempre se calcula aca.
-const plans = ['static', 'server', 'crmb', 'crmf'] as const
-type Plan = (typeof plans)[number]
-const categoryOfPlan: Record<Plan, Category> = { static: 'bronze', server: 'silver', crmb: 'gold', crmf: 'diamond' }
-export const categoryFor = (plan: Plan | null): Category => (plan ? categoryOfPlan[plan] : 'bronze')
 
 interface ClientRow {
   id: number
@@ -54,9 +51,6 @@ type ServiceProduct = (typeof serviceProducts)[number]
 /** Estado de cada servicio: posible cliente, propuesta enviada, cliente o rechazado. */
 const serviceStatuses = ['prospect', 'proposal', 'client', 'rejected'] as const
 
-/** Mantenimiento contratado -> plan del cliente (de ahi salen su categoria y el precio del debito automatico). */
-export const planOfService: Partial<Record<ServiceProduct, Plan>> = { maint_page: 'static', maint_store: 'server', maint_crmb: 'crmb', maint_crm: 'crmf' }
-export const planRank: Record<Plan, number> = { static: 1, server: 2, crmb: 3, crmf: 4 }
 
 interface ServiceRow {
   client_id: number
@@ -66,6 +60,8 @@ interface ServiceRow {
   currency: 'ARS' | 'USD'
   discount_percent: number
   discount_months: number | null
+  year: number | null
+  sold_at: string | null
 }
 
 const toService = (s: ServiceRow) => ({
@@ -77,6 +73,8 @@ const toService = (s: ServiceRow) => ({
   discountPercent: s.discount_percent,
   /** Meses que dura el descuento (null = todo el periodo). */
   discountMonths: s.discount_months,
+  /** Ano al que corresponde: el de la venta si ya esta vendido; si no, el de la oportunidad. */
+  year: s.status === 'client' && s.sold_at ? Number(arDate(new Date(s.sold_at)).slice(0, 4)) : (s.year ?? Number(arDate().slice(0, 4))),
   /** Precio con el descuento aplicado, en centavos. */
   finalPrice: s.discount_percent ? discounted(s.price, s.discount_percent) : s.price,
 })
@@ -87,7 +85,7 @@ function servicesByClient(ids: number[]): Map<number, ReturnType<typeof toServic
   if (!ids.length) return out
   const rows = db
     .prepare(
-      `SELECT client_id, product, status, price, currency, discount_percent, discount_months FROM client_services
+      `SELECT client_id, product, status, price, currency, discount_percent, discount_months, year, sold_at FROM client_services
        WHERE client_id IN (${ids.map(() => '?').join(',')}) ORDER BY id`,
     )
     .all(...ids) as unknown as ServiceRow[]
@@ -261,6 +259,8 @@ const clientSchema = z.object({
         discountPercent: z.number().int().min(0).max(90).default(0),
         /** Meses que dura el descuento; vacio = todo el periodo. */
         discountMonths: z.number().int().min(1).max(120).nullish().transform((v) => v ?? null),
+        /** Ano de la oportunidad; vacio = se conserva el que tenia (o el actual si es nueva). */
+        year: z.number().int().min(2026).max(2100).optional(),
       }),
     )
     .max(10)
@@ -305,18 +305,18 @@ function derive(c: z.infer<typeof clientSchema>): { plan: Plan | null; price: nu
 /** Reemplaza los servicios del cliente por los que llegan. Va dentro de la transaccion que guarda al cliente. */
 function saveServices(clientId: number, services: NonNullable<z.infer<typeof clientSchema>['services']>): void {
   // La fecha de venta se conserva: las filas se rehacen en cada guardado.
-  const sold = new Map(
-    (db.prepare('SELECT product, sold_at FROM client_services WHERE client_id = ?').all(clientId) as { product: string; sold_at: string | null }[]).map((r) => [r.product, r.sold_at]),
+  const previous = new Map(
+    (db.prepare('SELECT product, sold_at, year FROM client_services WHERE client_id = ?').all(clientId) as { product: string; sold_at: string | null; year: number | null }[]).map((r) => [r.product, r]),
   )
   db.prepare('DELETE FROM client_services WHERE client_id = ?').run(clientId)
   const insert = db.prepare(
-    'INSERT INTO client_services (client_id, product, status, price, currency, discount_percent, discount_months, sold_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO client_services (client_id, product, status, price, currency, discount_percent, discount_months, sold_at, year) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
   )
   for (const s of services) {
     // Solo los mantenimientos (que se cobran todos los meses) llevan descuento; un proyecto se vende a su precio de lista.
     // Todos los servicios pueden llevar descuento; los meses solo tienen sentido en los mantenimientos (se cobran todos los meses).
     const percent = s.discountPercent
-    insert.run(clientId, s.product, s.status, s.price, s.currency, percent, percent && s.product.startsWith('maint_') ? s.discountMonths : null, s.status === 'client' ? (sold.get(s.product) ?? null) : null)
+    insert.run(clientId, s.product, s.status, s.price, s.currency, percent, percent && s.product.startsWith('maint_') ? s.discountMonths : null, s.status === 'client' ? (previous.get(s.product)?.sold_at ?? null) : null, s.year ?? previous.get(s.product)?.year ?? null)
   }
 }
 
@@ -372,6 +372,18 @@ clientsRouter.put('/:id', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, max:
 
   const c = parsed.data
   const d = derive(c)
+  // Un cliente sin servicios cargados (importado por CSV o anterior a los servicios) guarda su plan en la ficha: el
+  // formulario manda la lista vacia y eso no significa que haya que borrarlo.
+  const before = db.prepare('SELECT maintenance_plan, maintenance_price, maintenance_currency, prospect FROM clients WHERE id = ?').get(id.data) as
+    | Pick<ClientRow, 'maintenance_plan' | 'maintenance_price' | 'maintenance_currency' | 'prospect'>
+    | undefined
+  const hadServices = !!db.prepare('SELECT 1 FROM client_services WHERE client_id = ?').get(id.data)
+  if (before && !hadServices && c.services && !c.services.some((s) => planOfService[s.product])) {
+    d.plan = before.maintenance_plan
+    d.price = before.maintenance_price
+    d.currency = before.maintenance_currency
+    if (!before.prospect) d.prospect = false
+  }
   const newPrice = d.plan ? d.price : null
   const taxId = c.country === 'AR' && c.taxId ? normalizeCuil(c.taxId) : null
   // El codigo es el del pais (3 letras) y el numero interno: si se cambia el pais, el codigo se corrige.
@@ -384,21 +396,30 @@ clientsRouter.put('/:id', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, max:
   /** Lo que se cobra hoy por un precio normal dado: con la promocion vigente lleva su descuento. */
   const chargeNow = (price: number) => (sub?.promo_percent && !sub.promo_ended ? discounted(price, sub.promo_percent) : price)
   let debitAmountChanged = false
+  // Con el link todavia sin activar el servicio no esta vendido (la ficha no tiene plan): el precio sale del servicio.
+  const pendingService =
+    sub?.status === 'pending' && !d.plan ? c.services?.find((s) => s.product === sub.product && s.status !== 'rejected') : undefined
+  const debitPrice = pendingService?.price ?? newPrice
   if (sub) {
     // El debito cobra un importe fijo en pesos: no se puede quitar el precio ni pasarlo a dolares mientras exista.
-    if (!newPrice || newPrice <= 0 || d.currency !== 'ARS') {
+    if (!debitPrice || debitPrice <= 0 || (pendingService?.currency ?? d.currency) !== 'ARS') {
       res.status(409).json({ error: 'debit_price_locked' })
       return
     }
     // Con promocion, `amount` es lo que se cobra hoy (con descuento) y el precio del cliente es el valor normal.
     const listPrice = sub.full_amount ?? sub.amount
-    if (newPrice !== listPrice) {
+    if (debitPrice !== listPrice) {
+      // Cambiar lo que Mercado Pago le cobra al cliente es cosa de administradores.
+      if ((res.locals.user as SessionUser).role !== 'admin') {
+        res.status(403).json({ error: 'forbidden' })
+        return
+      }
       if (!mpEnabled()) {
         res.status(503).json({ error: 'mp_disabled' })
         return
       }
       try {
-        await updatePreapprovalAmount(sub.mp_id, chargeNow(newPrice) / 100)
+        await updatePreapprovalAmount(sub.mp_id, chargeNow(debitPrice) / 100)
       } catch (error) {
         captureError(error, { kind: 'mercadopago', message: 'No se pudo actualizar el monto de la suscripcion en Mercado Pago', path: req.path, method: req.method })
         res.status(502).json({ error: 'mp_error' })
@@ -418,11 +439,11 @@ clientsRouter.put('/:id', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, max:
         categoryFor(d.plan), clientSearchText({ ...c, code: newCode }), d.prospect ? 1 : 0, c.country, taxId, newCode, id.data,
       )
     if (updated.changes > 0 && c.services) saveServices(id.data, c.services)
-    if (debitAmountChanged && sub && newPrice) {
-      const charge = chargeNow(newPrice)
+    if (debitAmountChanged && sub && debitPrice) {
+      const charge = chargeNow(debitPrice)
       db.prepare('UPDATE subscriptions SET amount = ?, full_amount = CASE WHEN full_amount IS NULL THEN NULL ELSE ? END WHERE id = ?').run(
         charge,
-        newPrice,
+        debitPrice,
         sub.id,
       )
       // El proximo cobro (todavia pendiente) pasa al monto nuevo; lo ya cobrado queda como historial.
@@ -554,10 +575,10 @@ clientsRouter.post('/import', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, 
 
 /* ---------- Eliminar ---------- */
 
-// Cualquier usuario del CRM (todos son administradores) puede eliminar clientes, igual que crearlos o editarlos.
+// Solo administradores: se pierde el historial de cobros.
 // Se borra todo lo del cliente en cascada: sus pagos (el historial), sus tareas, sus formularios y sus suscripciones.
 // Unica condicion: con debito automatico vigente primero hay que cancelarlo (si no, Mercado Pago seguiria cobrando).
-clientsRouter.delete('/:id', sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, max: 120 }), (req, res) => {
+clientsRouter.delete('/:id', requireAdmin, sameOrigin, rateLimit({ windowMs: 15 * 60 * 1000, max: 120 }), (req, res) => {
   const id = z.coerce.number().int().positive().safeParse(req.params.id)
   if (!id.success) {
     res.status(400).json({ error: 'invalid_input' })

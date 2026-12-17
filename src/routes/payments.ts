@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { z } from 'zod'
 import { db } from '../db.js'
 import { requireAdmin } from '../middleware/guards.js'
+import { arDate } from '../time.js'
 
 export const paymentsRouter = Router()
 
@@ -50,8 +51,8 @@ const toPayment = (r: PaymentRow) => ({
   createdAt: r.created_at,
 })
 
-/** Fecha de hoy (AAAA-MM-DD, UTC): lo pendiente con fecha anterior esta vencido. */
-const today = () => new Date().toISOString().slice(0, 10)
+/** Fecha de hoy en Argentina (AAAA-MM-DD): lo pendiente con fecha anterior esta vencido. */
+const today = () => arDate()
 
 /* ---------- Listar ---------- */
 

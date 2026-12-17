@@ -12,6 +12,8 @@ import {
 } from './mercadopago.js'
 import { sendBillingNotices } from './notices.js'
 import { emit } from './realtime.js'
+import { closeSale, planOfService } from './sales.js'
+import { arDate } from './time.js'
 
 /**
  * Logica del debito automatico: mantiene al dia las suscripciones y los pagos del CRM segun lo que informa Mercado Pago.
@@ -63,7 +65,8 @@ function conceptOf(sub: SubscriptionRow): string {
   const client = db.prepare('SELECT maintenance_plan FROM clients WHERE id = ?').get(sub.client_id) as
     | { maintenance_plan: string | null }
     | undefined
-  return client?.maintenance_plan ?? ''
+  // Sin plan en la ficha todavia (el primer cobro puede llegar antes que el aviso de activacion): vale el del servicio.
+  return client?.maintenance_plan ?? planOfService[sub.product ?? ''] ?? ''
 }
 
 /** Lo que ve la web del debito de un cliente: el estado y, mientras espera la tarjeta, el link para activarlo. */
@@ -147,9 +150,12 @@ export async function syncSubscription(mpId: string): Promise<void> {
       sub.id,
     )
     if (pre.status === 'cancelled') {
-      // Sin suscripcion no hay cobro que esperar: lo pendiente deja de ser deuda.
-      db.prepare(`DELETE FROM payments WHERE subscription_id = ? AND status = 'pending'`).run(sub.id)
+      // Mercado Pago tambien cancela solo (por ejemplo tras varios rechazos): lo vencido o rechazado sigue siendo deuda.
+      // Solo se quitan los cobros futuros, que ya no van a ocurrir.
+      db.prepare(`DELETE FROM payments WHERE subscription_id = ? AND status = 'pending' AND rejected = 0 AND due_date >= ?`).run(sub.id, arDate())
     } else {
+      // Primera vez que queda activa: recien ahi la venta esta cerrada (antes de ensurePending, que usa el plan).
+      if (sub.status === 'pending' && pre.status === 'authorized') closeSale(sub)
       ensurePending({ ...sub, status: pre.status, next_payment_date: next })
     }
   })()

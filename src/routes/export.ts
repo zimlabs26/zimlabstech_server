@@ -5,6 +5,7 @@ import { db } from '../db.js'
 import { requireAdmin } from '../middleware/guards.js'
 import { rateLimit } from '../middleware/rateLimit.js'
 import { createZip } from '../zip.js'
+import { arDate } from '../time.js'
 
 export const exportRouter = Router()
 
@@ -79,7 +80,7 @@ function rowsFor(dataset: Dataset, lang: Lang, userId: number): Row[] {
       ).map((r) => [r.name, r.company, r.email, r.phone, r.plan, r.category, r.price === null ? '' : money(r.price as number, lang), r.currency, r.notes, r.createdAt])
 
     case 'payments': {
-      const today = new Date().toISOString().slice(0, 10)
+      const today = arDate()
       return (
         db
           .prepare(

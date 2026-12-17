@@ -362,6 +362,16 @@ db.exec(`
   CREATE TRIGGER IF NOT EXISTS client_services_unsold AFTER UPDATE OF status ON client_services WHEN NEW.status != 'client' AND NEW.sold_at IS NOT NULL
   BEGIN UPDATE client_services SET sold_at = NULL WHERE id = NEW.id; END;
 `)
+// Ano al que corresponde cada oportunidad (propuesta, posible cliente o rechazado): se cuenta solo en ese ano. Lo vendido
+// se cuenta por su fecha de venta. Lo que ya estaba cargado toma el ano de alta del cliente. Hora de Argentina (UTC-3).
+if (!(db.prepare('PRAGMA table_info(client_services)').all() as { name: string }[]).some((c) => c.name === 'year')) {
+  db.exec('ALTER TABLE client_services ADD COLUMN year INTEGER')
+  db.exec(`UPDATE client_services SET year = CAST(strftime('%Y', COALESCE((SELECT created_at FROM clients WHERE clients.id = client_services.client_id), created_at), '-3 hours') AS INTEGER)`)
+}
+db.exec(`
+  CREATE TRIGGER IF NOT EXISTS client_services_year_insert AFTER INSERT ON client_services WHEN NEW.year IS NULL
+  BEGIN UPDATE client_services SET year = CAST(strftime('%Y', 'now', '-3 hours') AS INTEGER) WHERE id = NEW.id; END;
+`)
 // Un descuento solo tiene sentido en un mantenimiento: si algun proyecto lo traia, vuelve a su precio de lista.
 if (!hadClientServices) {
   // Lo que ya estaba cargado: el plan de mantenimiento de cada cliente pasa a ser un servicio de mantenimiento

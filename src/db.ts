@@ -486,6 +486,17 @@ if (!(db.pragma('table_info(audits)') as { name: string }[]).some((c) => c.name 
   const have = new Set((db.pragma('table_info(audits)') as { name: string }[]).map((c) => c.name))
   for (const col of ['crm_extra', 'store_extra']) if (!have.has(col)) db.exec(`ALTER TABLE audits ADD COLUMN ${col} TEXT`)
 }
+// Clave de cada empresa auditada: se genera sola al darla de alta. Con ella su servidor muestra las rutas privadas y
+// consulta sus fechas de auditoria.
+{
+  const have = new Set((db.pragma('table_info(audits)') as { name: string }[]).map((c) => c.name))
+  if (!have.has('audit_key')) db.exec('ALTER TABLE audits ADD COLUMN audit_key TEXT')
+  db.exec(`
+    UPDATE audits SET audit_key = lower(hex(randomblob(32))) WHERE audit_key IS NULL;
+    CREATE TRIGGER IF NOT EXISTS audits_key AFTER INSERT ON audits WHEN NEW.audit_key IS NULL
+    BEGIN UPDATE audits SET audit_key = lower(hex(randomblob(32))) WHERE id = NEW.id; END;
+  `)
+}
 // Programacion de la auditoria POR EMPRESA: cada una tiene su frecuencia (`manual` = nunca, solo a pedido), su ultima
 // auditoria completa y la proxima programada. Las que ya existian heredan la programacion que tenia toda la auditoria.
 let inheritAuditSchedule = false

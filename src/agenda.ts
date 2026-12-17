@@ -8,7 +8,7 @@ import { runAudit } from './routes/audits.js'
 /**
  * Agenda de auditorias: cada empresa tiene una auditoria programada cada 14 dias, con sus proximas fechas ya escritas
  * en la tabla `scheduled_audits`. Se suma a la revision automatica de cada empresa (su frecuencia no cambia).
- * El servidor de un cliente puede preguntar sus fechas en GET /api/audit-schedule (con la clave AUDIT_FEED_KEY).
+ * El servidor de un cliente puede preguntar sus fechas en GET /api/audit-schedule (con la clave de su empresa).
  */
 
 const EVERY_MS = 14 * 86_400_000
@@ -74,9 +74,7 @@ const originOf = (raw: unknown) => {
   }
 }
 
-const validKey = (sent: string) => {
-  const key = process.env.AUDIT_FEED_KEY ?? ''
-  if (key.length < 32) return false // sin clave configurada la ruta queda cerrada
+const sameKey = (sent: string, key: string) => {
   const a = Buffer.from(sent)
   const b = Buffer.from(key)
   return a.length === b.length && timingSafeEqual(a, b)
@@ -86,11 +84,12 @@ export const agendaRouter = Router()
 
 /** `url` = direccion del servidor auditado. Solo devuelve fechas: ningun dato de la empresa ni de sus resultados. */
 agendaRouter.get('/', rateLimit({ windowMs: 15 * 60 * 1000, max: 60 }), (req, res) => {
-  if (!validKey(String(req.get('x-audit-key') ?? ''))) return res.status(401).json({ error: 'unauthorized' })
+  const sent = String(req.get('x-audit-key') ?? '')
   const origin = originOf(req.query.url)
-  const audits = db.prepare('SELECT id, crm_url, store_url FROM audits').all() as { id: number; crm_url: string | null; store_url: string | null }[]
-  const found = origin ? audits.find((a) => originOf(a.crm_url) === origin || originOf(a.store_url) === origin) : undefined
-  if (!found) return res.status(404).json({ error: 'not_found' })
+  const audits = db.prepare('SELECT id, crm_url, store_url, audit_key FROM audits').all() as { id: number; crm_url: string | null; store_url: string | null; audit_key: string }[]
+  // Direccion desconocida y clave equivocada responden igual: no se puede averiguar quien es cliente.
+  const found = origin ? audits.find((a) => (originOf(a.crm_url) === origin || originOf(a.store_url) === origin) && sameKey(sent, a.audit_key)) : undefined
+  if (!found) return res.status(401).json({ error: 'unauthorized' })
   fillSchedule()
   res.json({ fechas: pendingOf(found.id).map((p) => p.scheduled_at) })
 })

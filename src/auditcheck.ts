@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto'
 import dns from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
@@ -124,14 +123,9 @@ function decode(buf: Buffer, encoding: string | undefined): string {
   }
 }
 
-/**
- * Firma para las rutas de salud privadas: HMAC del dominio con AUDIT_FEED_KEY. La clave nunca viaja, y la firma de un
- * dominio no sirve en otro. Solo por https.
- */
-const auditHeaders = (url: URL): Record<string, string> => {
-  const key = process.env.AUDIT_FEED_KEY ?? ''
-  return key.length >= 32 && url.protocol === 'https:' ? { 'x-audit-key': createHmac('sha256', key).update(url.hostname).digest('hex') } : {}
-}
+/** La clave de la empresa, para sus rutas privadas: solo por https y solo a su propio servidor. */
+const auditHeaders = (url: URL, key?: string | null, server?: string): Record<string, string> =>
+  key && url.protocol === 'https:' && url.origin === parseAuditUrl(server ?? '')?.origin ? { 'x-audit-key': key } : {}
 
 function request(url: URL, wantBody = false, extra: Record<string, string> = {}): Promise<Hop> {
   return new Promise((resolve, reject) => {
@@ -286,12 +280,12 @@ const textOf = (html: string) =>
  * Campo extra de un CRM o tienda (metodo de pago, correo, envios...): se revisa por una ruta del servidor del cliente que
  * informa si eso funciona. Verde solo si responde y lo confirma con `{ "ok": true }`; `{ "ok": false }` es un problema.
  */
-export async function checkRoute(rawUrl: string): Promise<CheckResult> {
+export async function checkRoute(rawUrl: string, key?: string | null, server?: string): Promise<CheckResult> {
   const url = parseAuditUrl(rawUrl)
   if (!url) return fail('blocked', 'Direccion no valida')
   let hop: Hop
   try {
-    hop = await request(url, true, auditHeaders(url))
+    hop = await request(url, true, auditHeaders(url, key, server))
   } catch (error) {
     const code = errorCode(error)
     return fail(code, String((error as { code?: unknown })?.code ?? code).slice(0, 80), broke(url, error))
@@ -327,7 +321,7 @@ export async function checkRoute(rawUrl: string): Promise<CheckResult> {
  * `healthUrl`: solo para el servidor de un CRM o tienda (`crm`): ruta de salud de la base de datos si no es la de siempre
  * (/api/health del mismo servidor). Nunca se guardan claves ni cadenas de conexion: la base se revisa por esa ruta.
  */
-export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthUrl?: string | null): Promise<CheckResult> {
+export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthUrl?: string | null, key?: string | null): Promise<CheckResult> {
   const first = parseAuditUrl(rawUrl)
   if (!first) return fail('blocked', 'Direccion no valida')
   const customHealth = healthUrl ? parseAuditUrl(healthUrl) : null
@@ -381,7 +375,7 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
         }
       }),
     ),
-    kind === 'crm' ? settle(request(new URL('/api/health/services', url), true, auditHeaders(new URL('/api/health/services', url)))) : null,
+    kind === 'crm' ? settle(request(new URL('/api/health/services', url), true, auditHeaders(new URL('/api/health/services', url), key, rawUrl))) : null,
   ])
 
   /* ---- Funciona: responde ---- */

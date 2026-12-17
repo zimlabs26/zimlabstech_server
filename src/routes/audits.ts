@@ -44,6 +44,7 @@ interface AuditRow {
   store_app_url: string | null
   store_db_url: string | null
   crm_extra: string | null
+  audit_key: string
   store_extra: string | null
   page_result: string | null
   crm_result: string | null
@@ -55,7 +56,7 @@ interface AuditRow {
 }
 
 const columns =
-  'id, name, status, logo, page_url, crm_url, crm_app_url, crm_db_url, store_url, store_app_url, store_db_url, crm_extra, store_extra, page_result, crm_result, store_result, frequency, last_run_at, next_run_at'
+  'id, name, status, logo, page_url, crm_url, crm_app_url, crm_db_url, store_url, store_app_url, store_db_url, crm_extra, store_extra, audit_key, page_result, crm_result, store_result, frequency, last_run_at, next_run_at'
 
 /** Una capa de un CRM o tienda: su estado (null = no se pudo revisar), sus alertas y lo que tardo en responder. */
 interface Layer {
@@ -318,8 +319,8 @@ export async function runAudit(id: number, only: Kind[] = KINDS): Promise<void> 
         const app = appUrlOf(row, kind)
         const [appResult, serverResult, extraResults] = await Promise.all([
           app ? runCheck(app, 'app') : null,
-          runCheck(url, 'crm', dbUrlOf(row, kind)),
-          Promise.all(extraOf(row, kind).map((x) => checkRoute(x.url.startsWith('/') ? new URL(x.url, url).toString() : x.url))),
+          runCheck(url, 'crm', dbUrlOf(row, kind), row.audit_key),
+          Promise.all(extraOf(row, kind).map((x) => checkRoute(x.url.startsWith('/') ? new URL(x.url, url).toString() : x.url, row.audit_key, url))),
         ])
         result = merge(appResult, serverResult, extraResults)
       }
@@ -532,6 +533,13 @@ auditsRouter.put('/:id', requireSuper, sameOrigin, limiter, (req, res) => {
   res.json({ audit: toAudit(row) })
   const toRun = changed.filter((kind) => urlOf(row, kind))
   if (toRun.length) void runAudit(id.data, toRun)
+})
+
+/** La clave de una empresa, para cargarla en su servidor. No viaja en el listado. */
+auditsRouter.get('/:id/key', requireSuper, limiter, (req, res) => {
+  const row = db.prepare('SELECT audit_key AS key FROM audits WHERE id = ?').get(Number(req.params.id)) as { key: string } | undefined
+  if (!row) return res.status(404).json({ error: 'not_found' })
+  res.set('Cache-Control', 'no-store').json(row)
 })
 
 auditsRouter.delete('/:id', requireSuper, sameOrigin, limiter, (req, res) => {

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto'
 import dns from 'node:dns'
 import http from 'node:http'
 import https from 'node:https'
@@ -123,7 +124,16 @@ function decode(buf: Buffer, encoding: string | undefined): string {
   }
 }
 
-function request(url: URL, wantBody = false): Promise<Hop> {
+/**
+ * Firma para las rutas de salud privadas: HMAC del dominio con AUDIT_FEED_KEY. La clave nunca viaja, y la firma de un
+ * dominio no sirve en otro. Solo por https.
+ */
+const auditHeaders = (url: URL): Record<string, string> => {
+  const key = process.env.AUDIT_FEED_KEY ?? ''
+  return key.length >= 32 && url.protocol === 'https:' ? { 'x-audit-key': createHmac('sha256', key).update(url.hostname).digest('hex') } : {}
+}
+
+function request(url: URL, wantBody = false, extra: Record<string, string> = {}): Promise<Hop> {
   return new Promise((resolve, reject) => {
     const host = url.hostname.replace(/^\[|\]$/g, '')
     if (net.isIP(host) && isPrivateAddress(host)) return reject(Object.assign(new Error('Direccion no permitida'), { code: 'EBLOCKED' }))
@@ -139,6 +149,7 @@ function request(url: URL, wantBody = false): Promise<Hop> {
           'user-agent': 'ZimlabsAudit/1.0',
           accept: wantBody ? 'text/html,application/json;q=0.9,*/*;q=0.8' : '*/*',
           'accept-encoding': 'gzip, br',
+          ...extra,
         },
       },
       (res) => {
@@ -212,14 +223,15 @@ const clean = (text: string) =>
     .replace(/[A-Za-z0-9_-]{40,}/g, '***')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 300)
+    .slice(0, 600)
 
 /** Lo que dijo el servidor al fallar: el mensaje de su JSON, o el comienzo del texto. */
 function messageOf(body: string): string {
   try {
-    const json = JSON.parse(body) as { error?: unknown; message?: unknown; db?: { error?: unknown; message?: unknown } }
+    const json = JSON.parse(body) as { error?: unknown; message?: unknown; detail?: unknown; db?: { error?: unknown; message?: unknown } }
     const found = [json?.db?.error, json?.db?.message, json?.error, json?.message].find((v) => typeof v === 'string' && v)
-    return typeof found === 'string' ? found : ''
+    const detail = json?.detail ? (typeof json.detail === 'string' ? json.detail : JSON.stringify(json.detail)) : ''
+    return [typeof found === 'string' ? found : '', detail].filter(Boolean).join(' · ')
   } catch {
     return body.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').trim().slice(0, 200)
   }
@@ -279,7 +291,7 @@ export async function checkRoute(rawUrl: string): Promise<CheckResult> {
   if (!url) return fail('blocked', 'Direccion no valida')
   let hop: Hop
   try {
-    hop = await request(url, true)
+    hop = await request(url, true, auditHeaders(url))
   } catch (error) {
     const code = errorCode(error)
     return fail(code, String((error as { code?: unknown })?.code ?? code).slice(0, 80), broke(url, error))
@@ -307,7 +319,7 @@ export async function checkRoute(rawUrl: string): Promise<CheckResult> {
     sslExpiresOn: null,
     checks: { passed: alert ? 0 : 1, total: 1 },
     severe: alert && red ? [alert] : [],
-    info: alert ? { [alert]: clean(alert === 'slow' ? `${url.origin}${url.pathname} → ${hop.ms} ms (> ${SLOW_MS} ms)` : answer(url, hop)) } : {},
+    info: alert ? { [alert]: clean(alert === 'slow' ? `${url.origin}${url.pathname} → ${hop.ms} ms (> ${SLOW_MS} ms)` : alert === 'route_failed' && !messageOf(hop.body) ? `${answer(url, hop)} · sin motivo: la ruta no envía el campo "error"` : answer(url, hop)) } : {},
   }
 }
 
@@ -369,7 +381,7 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
         }
       }),
     ),
-    kind === 'crm' ? settle(request(new URL('/api/health/services', url), true)) : null,
+    kind === 'crm' ? settle(request(new URL('/api/health/services', url), true, auditHeaders(new URL('/api/health/services', url)))) : null,
   ])
 
   /* ---- Funciona: responde ---- */

@@ -10,6 +10,7 @@ import { config } from './config.js'
 import { db } from './db.js'
 import { rateLimit } from './middleware/rateLimit.js'
 import { captureError } from './errorlog.js'
+import { currentMaintenance } from './maintenance.js'
 import { requireUser } from './middleware/guards.js'
 import { openConnection } from './realtime.js'
 import { adminRouter } from './routes/admin.js'
@@ -115,6 +116,11 @@ function checkDatabase(): { ok: boolean; ms: number } {
 app.get('/api/health', rateLimit({ windowMs: 60_000, max: 60 }), (_req, res) => {
   const { ok, ms } = checkDatabase()
   res.status(ok ? 200 : 503).json({ ok, db: { ok, ms } })
+})
+
+// Aviso de mantenimiento para la campanita del CRM.
+app.get('/api/maintenance', requireUser, (_req, res) => {
+  res.json({ maintenance: currentMaintenance() })
 })
 
 // Tiempo real: la conexion queda abierta y el servidor avisa cuando algo cambia (ver realtime.ts).

@@ -235,6 +235,46 @@ const textOf = (html: string) =>
   html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
 
 /**
+ * Campo extra de un CRM o tienda (metodo de pago, correo, envios...): se revisa por una ruta del servidor del cliente que
+ * informa si eso funciona. Verde solo si responde y lo confirma con `{ "ok": true }`; `{ "ok": false }` es un problema.
+ */
+export async function checkRoute(rawUrl: string): Promise<CheckResult> {
+  const url = parseAuditUrl(rawUrl)
+  if (!url) return fail('blocked', 'Direccion no valida')
+  let hop: Hop
+  try {
+    hop = await request(url, true)
+  } catch (error) {
+    const code = errorCode(error)
+    return fail(code, String((error as { code?: unknown })?.code ?? code).slice(0, 80))
+  }
+  let ok: unknown
+  try {
+    ok = (JSON.parse(hop.body) as { ok?: unknown })?.ok
+  } catch {
+    /* no respondio JSON: no confirma nada */
+  }
+  const [alert, red]: [string | null, boolean] =
+    ok === false ? ['route_failed', true]
+    : hop.status === 404 ? ['no_route', false]
+    : hop.status === 401 || hop.status === 403 ? ['route_auth', false]
+    : hop.status < 200 || hop.status >= 300 ? ['route_failed', true]
+    : ok !== true ? ['route_unconfirmed', false]
+    : hop.ms > SLOW_MS ? ['slow', false]
+    : [null, false]
+  return {
+    status: !alert ? 'green' : red ? 'red' : 'yellow',
+    alerts: alert ? [alert] : [],
+    detail: `HTTP ${hop.status} · ${hop.ms} ms`,
+    httpStatus: hop.status,
+    responseMs: hop.ms,
+    sslExpiresOn: null,
+    checks: { passed: alert ? 0 : 1, total: 1 },
+    severe: alert && red ? [alert] : [],
+  }
+}
+
+/**
  * `healthUrl`: solo para el servidor de un CRM o tienda (`crm`): ruta de salud de la base de datos si no es la de siempre
  * (/api/health del mismo servidor). Nunca se guardan claves ni cadenas de conexion: la base se revisa por esa ruta.
  */
@@ -275,12 +315,13 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
   const settle = <T>(p: Promise<T>) => p.catch(() => null)
   const isHtml = /html/i.test(String(hop.headers['content-type'] ?? ''))
   const assets = kind !== 'crm' && hop.status < 400 && hop.body && isHtml ? assetsOf(hop.body, url) : []
-  const [health, robots, sitemap, twin, assetResults] = await Promise.all([
+  const [health, robots, sitemap, twin, assetResults, services] = await Promise.all([
     kind === 'crm' ? settle(request(customHealth ?? new URL('/api/health', url), true)) : null,
     kind === 'page' ? settle(request(new URL('/robots.txt', url))) : null,
     kind === 'page' ? settle(request(new URL('/sitemap.xml', url))) : null,
     url.protocol === 'https:' ? settle(request(new URL('/', httpTwin))) : null,
     Promise.all(assets.map(async (a) => ({ critical: a.critical, ok: !!(await settle(request(a.url)).then((h) => h && h.status < 400)) }))),
+    kind === 'crm' ? settle(request(new URL('/api/health/services', url), true)) : null,
   ])
 
   /* ---- Funciona: responde ---- */
@@ -320,6 +361,16 @@ export async function runCheck(rawUrl: string, kind: AuditKind = 'page', healthU
     } else {
       check(healthOk, 'health_failed', true)
       if (healthOk) check(dbState === 'ok', 'no_db_check') // un servidor viejo no informa el estado de su base de datos
+    }
+    // Pagos, correo y envios: solo si el servidor los informa en /api/health/services (si no tiene la ruta, no se evalua).
+    try {
+      const { services: s } = JSON.parse(services?.body ?? '') as { services?: Record<string, { ok?: unknown } | undefined> }
+      for (const [name, alert, severe] of [['payments', 'payments_failed', true], ['mail', 'mail_failed', false], ['shipping', 'shipping_failed', false]] as const) {
+        const ok = s?.[name]?.ok
+        if (typeof ok === 'boolean') check(ok, alert, severe)
+      }
+    } catch {
+      /* el servidor no informa sus servicios */
     }
   } else if (reachable && hop.body && isHtml) {
     /* ---- Pagina: el contenido ---- */

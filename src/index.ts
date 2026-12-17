@@ -26,6 +26,7 @@ import { pricingRouter, promotionsRouter } from './routes/promotions.js'
 import { reconcile } from './billing.js'
 import { sendBillingNotices } from './notices.js'
 import { auditsRouter, tickAuditSchedule } from './routes/audits.js'
+import { agendaRouter, tickAgenda } from './agenda.js'
 import { paymentsRouter } from './routes/payments.js'
 import { subscriptionsRouter } from './routes/subscriptions.js'
 import { tasksRouter } from './routes/tasks.js'
@@ -144,6 +145,7 @@ app.use('/api/pricing', pricingRouter) // publico: lo que muestra la web
 app.use('/api/promotions', promotionsRouter)
 app.use('/api/subscriptions', subscriptionsRouter)
 app.use('/api/audits', auditsRouter)
+app.use('/api/audit-schedule', agendaRouter) // servidores de clientes: con clave, solo fechas
 app.use('/api/analytics', analyticsRouter) // solo administradores: resumen de Google Analytics
 // Publico (lo llama Mercado Pago): cada aviso se valida con la firma del webhook.
 app.use('/api/webhooks', webhooksRouter)
@@ -200,6 +202,8 @@ setInterval(() => void sendBillingNotices(), 60 * 60 * 1000).unref()
 // Auditoria: la corrida de todo es a pedido o programada (cada dia, 7 dias, 15 dias o 1 mes); cada 15 minutos se mira si toca.
 setTimeout(() => void tickAuditSchedule(), 60_000).unref()
 setInterval(() => void tickAuditSchedule(), 15 * 60 * 1000).unref()
+setTimeout(() => void tickAgenda(), 90_000).unref()
+setInterval(() => void tickAgenda(), 15 * 60 * 1000).unref()
 // Saldo de Mercado Pago: todos los dias a las 00:00 de Argentina (se revisa cada 5 minutos, y al arrancar).
 setTimeout(() => syncIfDue(), 75_000).unref()
 setInterval(() => syncIfDue(), 5 * 60 * 1000).unref()

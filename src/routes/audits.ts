@@ -1,7 +1,7 @@
 import express, { Router } from 'express'
 import { z } from 'zod'
 import type { SessionUser } from '../auth/sessions.js'
-import { parseAuditUrl, runCheck, type AuditStatus, type CheckResult } from '../auditcheck.js'
+import { checkRoute, parseAuditUrl, runCheck, type AuditStatus, type CheckResult } from '../auditcheck.js'
 import { db } from '../db.js'
 import { captureError } from '../errorlog.js'
 import { requireAdmin, requireSuper, requireUser, sameOrigin } from '../middleware/guards.js'
@@ -43,6 +43,8 @@ interface AuditRow {
   store_url: string | null
   store_app_url: string | null
   store_db_url: string | null
+  crm_extra: string | null
+  store_extra: string | null
   page_result: string | null
   crm_result: string | null
   store_result: string | null
@@ -53,7 +55,7 @@ interface AuditRow {
 }
 
 const columns =
-  'id, name, status, logo, page_url, crm_url, crm_app_url, crm_db_url, store_url, store_app_url, store_db_url, page_result, crm_result, store_result, frequency, last_run_at, next_run_at'
+  'id, name, status, logo, page_url, crm_url, crm_app_url, crm_db_url, store_url, store_app_url, store_db_url, crm_extra, store_extra, page_result, crm_result, store_result, frequency, last_run_at, next_run_at'
 
 /** Una capa de un CRM o tienda: su estado (null = no se pudo revisar), sus alertas y lo que tardo en responder. */
 interface Layer {
@@ -66,7 +68,18 @@ interface Layers {
   app: Layer | null
   server: Layer
   db: Layer
+  /** Campos extra (pago, correo, envios...), en el mismo orden en que se cargaron. */
+  extra?: Layer[]
 }
+
+const EXTRA_TYPES = ['payment', 'mail', 'shipping', 'other'] as const
+/** Un campo extra: `url` es una ruta del servidor ("/api/health/pagos") o una direccion completa. */
+interface Extra {
+  type: (typeof EXTRA_TYPES)[number]
+  name: string
+  url: string
+}
+const extraOf = (r: AuditRow, kind: AppKind): Extra[] => JSON.parse((kind === 'crm' ? r.crm_extra : r.store_extra) ?? '[]') as Extra[]
 
 /** Ultimo resultado guardado de un servicio. */
 type StoredResult = CheckResult & { checkedAt: string; layers?: Layers }
@@ -93,6 +106,7 @@ const toService = (r: AuditRow, kind: Kind) => {
     /** Solo CRM y tienda: el frontend y la ruta de salud de la base de datos (null = la del servidor). */
     appUrl: kind === 'page' ? null : appUrlOf(r, kind),
     dbUrl: kind === 'page' ? null : dbUrlOf(r, kind),
+    extra: kind === 'page' ? [] : extraOf(r, kind),
     status: res?.status ?? null,
     /** En CRM y tienda cada alerta lleva el origen: "app:" (frontend) o "srv:" (servidor y base de datos). */
     alerts: res?.alerts ?? [],
@@ -129,6 +143,11 @@ const appServiceSchema = z
     app: z.string().trim().max(300),
     server: z.string().trim().max(300),
     db: z.string().trim().max(300).nullish(),
+    /** Sin el campo se conservan los que habia. */
+    extra: z
+      .array(z.object({ type: z.enum(EXTRA_TYPES), name: z.string().trim().max(40), url: z.string().trim().min(1).max(300) }).strict())
+      .max(8)
+      .optional(),
   })
   .strict()
   .nullable()
@@ -154,6 +173,7 @@ interface AppInput {
   app: string
   server: string
   db: string | null
+  extra: Extra[] | undefined
 }
 
 type Body =
@@ -179,7 +199,17 @@ function readBody(body: unknown): Body {
     if (!app) return { field: `${kind}App` }
     if (!server) return { field: `${kind}Server` }
     if (s.db && !dbUrl) return { field: `${kind}Db` }
-    return { app, server, db: dbUrl }
+    let extra: Extra[] | undefined
+    if (s.extra) {
+      extra = []
+      for (const x of s.extra) {
+        // Una ruta ("/...") se guarda tal cual y sigue al servidor si cambia de direccion.
+        const url = x.url.startsWith('/') ? (parseAuditUrl(new URL(x.url, server).toString()) ? x.url : null) : norm(x.url)
+        if (!url || (x.type === 'other' && !x.name)) return { field: `${kind}Extra` }
+        extra.push({ type: x.type, name: x.type === 'other' ? x.name : '', url })
+      }
+    }
+    return { app, server, db: dbUrl, extra }
   }
   const crm = appInput('crm')
   if (crm && 'field' in crm) return { ok: false, field: crm.field }
@@ -213,8 +243,12 @@ function overallStatus(r: AuditRow): AuditStatus | null {
 }
 
 /** Junta el resultado del frontend y el del servidor (con su base de datos) en uno solo, marcando de donde viene cada alerta. */
-function merge(app: CheckResult | null, server: CheckResult): CheckResult & { layers: Layers } {
-  const parts: { tag: string; r: CheckResult }[] = [...(app ? [{ tag: 'app', r: app }] : []), { tag: 'srv', r: server }]
+function merge(app: CheckResult | null, server: CheckResult, extra: CheckResult[] = []): CheckResult & { layers: Layers } {
+  const parts: { tag: string; r: CheckResult }[] = [
+    ...(app ? [{ tag: 'app', r: app }] : []),
+    { tag: 'srv', r: server },
+    ...extra.map((r, i) => ({ tag: `x${i}`, r })),
+  ]
   const ssl = parts.map((p) => p.r.sslExpiresOn).filter((d): d is string => !!d).sort()[0] ?? null
 
   // Estado de cada capa: rojo si tiene una alerta grave, amarillo si solo avisos, verde si ninguna.
@@ -239,6 +273,7 @@ function merge(app: CheckResult | null, server: CheckResult): CheckResult & { la
     app: app ? layerOf(app, app.alerts) : null,
     server: layerOf(server, serverAlerts),
     db: { status: dbStatus, alerts: dbAlerts, ms: null },
+    extra: extra.map((r) => layerOf(r, r.alerts)),
   }
   return {
     layers,
@@ -253,9 +288,12 @@ function merge(app: CheckResult | null, server: CheckResult): CheckResult & { la
   }
 }
 
+/** Campos extra al final de la firma: solo si hay, para no invalidar lo ya verificado. */
+const extraSignature = (extra: Extra[]) => (extra.length ? `|${JSON.stringify(extra)}` : '')
+
 /** Todo lo que identifica a lo auditado de un servicio: si cambia, el resultado viejo ya no vale. */
 const signature = (r: AuditRow, kind: Kind) =>
-  kind === 'page' ? String(r.page_url) : [urlOf(r, kind), appUrlOf(r, kind), dbUrlOf(r, kind)].join('|')
+  kind === 'page' ? String(r.page_url) : [urlOf(r, kind), appUrlOf(r, kind), dbUrlOf(r, kind)].join('|') + extraSignature(extraOf(r, kind))
 
 /**
  * Verifica los servicios de una entrada (todos, o solo `only`) y guarda cada resultado. Nunca lanza: un fallo de la
@@ -274,8 +312,12 @@ export async function runAudit(id: number, only: Kind[] = KINDS): Promise<void> 
       else {
         // CRM y tienda por capas: frontend (la web que usa la gente) y servidor con su base de datos.
         const app = appUrlOf(row, kind)
-        const [appResult, serverResult] = await Promise.all([app ? runCheck(app, 'app') : null, runCheck(url, 'crm', dbUrlOf(row, kind))])
-        result = merge(appResult, serverResult)
+        const [appResult, serverResult, extraResults] = await Promise.all([
+          app ? runCheck(app, 'app') : null,
+          runCheck(url, 'crm', dbUrlOf(row, kind)),
+          Promise.all(extraOf(row, kind).map((x) => checkRoute(x.url.startsWith('/') ? new URL(x.url, url).toString() : x.url))),
+        ])
+        result = merge(appResult, serverResult, extraResults)
       }
       db.transaction(() => {
         const current = db.prepare(`SELECT ${columns} FROM audits WHERE id = ?`).get(id) as unknown as AuditRow | undefined
@@ -404,6 +446,15 @@ auditsRouter.post('/run-all', requireAdmin, sameOrigin, rateLimit({ windowMs: 15
 
 /* ---------- Crear / editar / borrar / verificar (administradores) ---------- */
 
+/** Guarda los campos extra que llegaron (si no llegaron, quedan los que habia). */
+function saveExtra(id: number, b: Extract<Body, { ok: true }>): void {
+  for (const kind of APP_KINDS) {
+    const service = b[kind]
+    if (service && !service.extra) continue
+    db.prepare(`UPDATE audits SET ${kind}_extra = ? WHERE id = ?`).run(service?.extra?.length ? JSON.stringify(service.extra) : null, id)
+  }
+}
+
 /** Valores de las columnas de direcciones segun lo que llego (el mismo orden que `ADDRESS_COLUMNS`). */
 function addressValues(b: Extract<Body, { ok: true }>): (string | null)[] {
   return [
@@ -429,6 +480,7 @@ auditsRouter.post('/', requireSuper, sameOrigin, limiter, (req, res) => {
       .prepare(`INSERT INTO audits (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
       .run(body.name, ...addressValues(body), body.logo ?? null, user.id).lastInsertRowid,
   )
+  saveExtra(id, body)
   const row = db.prepare(`SELECT ${columns} FROM audits WHERE id = ?`).get(id) as unknown as AuditRow
   emit('audits', { exceptCid: res.locals.cid })
   res.status(201).json({ audit: toAudit(row) })
@@ -452,11 +504,11 @@ auditsRouter.put('/:id', requireSuper, sameOrigin, limiter, (req, res) => {
     return
   }
   // Un servicio con direccion nueva (o recien habilitado) pierde su resultado y se verifica de nuevo; si se deshabilita, se borra.
-  const nextSignature: Record<Kind, string> = {
-    page: String(body.page),
-    crm: body.crm ? [body.crm.server, body.crm.app, body.crm.db].join('|') : 'null||',
-    store: body.store ? [body.store.server, body.store.app, body.store.db].join('|') : 'null||',
+  const next = (kind: AppKind) => {
+    const s = body[kind]
+    return s ? [s.server, s.app, s.db].join('|') + extraSignature(s.extra ?? extraOf(before, kind)) : 'null||'
   }
+  const nextSignature: Record<Kind, string> = { page: String(body.page), crm: next('crm'), store: next('store') }
   const same = (kind: Kind) => {
     const was = signature(before, kind)
     return was === nextSignature[kind] || (!urlOf(before, kind) && nextSignature[kind].startsWith('null'))
@@ -464,6 +516,7 @@ auditsRouter.put('/:id', requireSuper, sameOrigin, limiter, (req, res) => {
   const changed = KINDS.filter((kind) => !same(kind))
   db.transaction(() => {
     db.prepare(`UPDATE audits SET name = ?, ${ADDRESS_COLUMNS.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`).run(body.name, ...addressValues(body), id.data)
+    saveExtra(id.data, body)
     for (const kind of changed) db.prepare(`UPDATE audits SET ${kind}_result = NULL WHERE id = ?`).run(id.data)
     // Logo: sin el campo no se toca; con null se quita; con una imagen se reemplaza.
     if (body.logo !== undefined) db.prepare('UPDATE audits SET logo = ? WHERE id = ?').run(body.logo, id.data)

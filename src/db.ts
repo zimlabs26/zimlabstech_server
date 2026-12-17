@@ -481,6 +481,11 @@ if (!(db.pragma('table_info(audits)') as { name: string }[]).some((c) => c.name 
   }
 }
 
+// Campos extra de un CRM o tienda (metodo de pago, correo, envios u otros): lista JSON de { type, name, url }.
+{
+  const have = new Set((db.pragma('table_info(audits)') as { name: string }[]).map((c) => c.name))
+  for (const col of ['crm_extra', 'store_extra']) if (!have.has(col)) db.exec(`ALTER TABLE audits ADD COLUMN ${col} TEXT`)
+}
 // Programacion de la auditoria POR EMPRESA: cada una tiene su frecuencia (`manual` = nunca, solo a pedido), su ultima
 // auditoria completa y la proxima programada. Las que ya existian heredan la programacion que tenia toda la auditoria.
 let inheritAuditSchedule = false
